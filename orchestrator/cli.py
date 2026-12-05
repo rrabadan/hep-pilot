@@ -1,0 +1,253 @@
+"""CLI entrypoint for `hep-orchestrator`."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import click
+
+from orchestrator.schemas import (
+    load_analysis_input,
+    load_dag_plan,
+    load_harnesses_config,
+    load_mcp_servers_config,
+    load_thresholds_config,
+    parse_regression_tickets,
+)
+from orchestrator.state_machine import OrchestratorEngine, resolve_mcps_for_role
+
+
+def _resolve_repo_root() -> Path:
+    cwd = Path.cwd()
+    if (cwd / "config" / "harnesses.yaml").exists():
+        return cwd
+    return Path(__file__).resolve().parent.parent
+
+
+@click.group()
+def main() -> None:
+    """Harness-Agnostic Autonomous HEP Analysis Orchestrator."""
+
+
+@main.command("run")
+@click.option("--goal", default=None, help="Scientific analysis goal description.")
+@click.option(
+    "--input",
+    "input_path",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Path to per-analysis ANALYSIS_INPUT.yaml manifest (refs, GitHub/GitLab repos, datasets).",
+)
+@click.option(
+    "--mode",
+    type=click.Choice(["autonomous", "gated"], case_sensitive=False),
+    default="autonomous",
+    show_default=True,
+    help="Execution mode: unattended autonomous or pause at human_gate nodes.",
+)
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=Path("workspace"),
+    show_default=True,
+    help="Per-analysis git-tracked workspace directory.",
+)
+@click.option(
+    "--harnesses",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Path to harnesses.yaml (default: config/harnesses.yaml).",
+)
+@click.option(
+    "--thresholds",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Path to thresholds.yaml (default: config/thresholds.yaml).",
+)
+@click.option(
+    "--mcp-config",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Path to mcp_servers.json (default: config/mcp_servers.json).",
+)
+@click.option(
+    "--adapter",
+    type=click.Choice(["claude_code", "generic_cli", "mock"], case_sensitive=False),
+    default=None,
+    help="Override adapter for all roles (e.g., mock for offline smoke tests).",
+)
+@click.option("--resume", is_flag=True, help="Resume an existing DAG_PLAN.yaml in workspace.")
+@click.option(
+    "--approve-gate",
+    "approve_gates",
+    multiple=True,
+    help="Node ID(s) whose human_gate is approved when resuming.",
+)
+@click.option(
+    "--benchmark-defect",
+    is_flag=True,
+    help="In mock mode, inject an upstream mass-window defect to test regression routing.",
+)
+def run_cmd(
+    goal: str | None,
+    input_path: Path | None,
+    mode: str,
+    workspace: Path,
+    harnesses: Path | None,
+    thresholds: Path | None,
+    mcp_config: Path | None,
+    adapter: str | None,
+    resume: bool,
+    approve_gates: tuple[str, ...],
+    benchmark_defect: bool,
+) -> None:
+    """Run Phase 0 research and the deterministic DAG execution loop."""
+    analysis_input = load_analysis_input(input_path) if input_path is not None else None
+    effective_goal = goal or (analysis_input.goal if analysis_input is not None else None)
+    if not effective_goal:
+        raise click.UsageError("Provide --goal and/or --input <ANALYSIS_INPUT.yaml>.")
+    if analysis_input is not None and goal:
+        analysis_input.goal = goal
+
+    repo_root = _resolve_repo_root()
+    harnesses_path = harnesses or (repo_root / "config" / "harnesses.yaml")
+    thresholds_path = thresholds or (repo_root / "config" / "thresholds.yaml")
+    mcp_path = mcp_config or (repo_root / "config" / "mcp_servers.json")
+
+    harnesses_cfg = load_harnesses_config(harnesses_path)
+    thresholds_cfg = load_thresholds_config(thresholds_path)
+    mcp_cfg = load_mcp_servers_config(mcp_path)
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=workspace.resolve(),
+        harnesses_config=harnesses_cfg,
+        thresholds_config=thresholds_cfg,
+        mcp_config=mcp_cfg,
+        mode=mode.lower(),
+        override_adapter=adapter.lower() if adapter else None,
+        benchmark_defect=benchmark_defect,
+        command_str=f"hep-orchestrator run --mode {mode.lower()} --workspace {workspace}",
+    )
+    plan = engine.run(
+        goal=effective_goal,
+        analysis_input=analysis_input,
+        resume=resume,
+        approved_gates=set(approve_gates),
+    )
+
+    summary = {
+        "analysis_name": plan.analysis_name,
+        "complete": plan.is_complete(),
+        "total_cost_usd": round(engine.total_cost_usd, 6),
+        "nodes": [
+            {
+                "id": n.id,
+                "status": n.status.value,
+                "retries": n.retries,
+                "regression_count": n.regression_count,
+                "confidence": n.last_confidence,
+            }
+            for n in plan.nodes
+        ],
+    }
+    click.echo(json.dumps(summary, indent=2))
+
+
+@main.command("status")
+@click.option(
+    "--workspace",
+    type=click.Path(exists=True, path_type=Path),
+    default=Path("workspace"),
+    show_default=True,
+    help="Workspace directory to inspect.",
+)
+def status_cmd(workspace: Path) -> None:
+    """Display DAG node statuses and open regression tickets."""
+    ws = workspace.resolve()
+    dag_path = ws / "DAG_PLAN.yaml"
+    if not dag_path.exists():
+        raise click.ClickException(f"No DAG_PLAN.yaml found in {ws}")
+    plan = load_dag_plan(dag_path)
+    tickets = parse_regression_tickets(ws / "REGRESSION_TICKETS.md")
+
+    payload = {
+        "analysis_name": plan.analysis_name,
+        "complete": plan.is_complete(),
+        "nodes": [
+            {
+                "id": n.id,
+                "status": n.status.value,
+                "retries": n.retries,
+                "regression_count": n.regression_count,
+                "last_confidence": n.last_confidence,
+            }
+            for n in plan.nodes
+        ],
+        "regression_tickets": [
+            {
+                "ticket_id": t.ticket_id,
+                "status": t.status,
+                "source_node": t.source_node,
+                "target_node": t.target_node,
+                "severity": t.severity,
+            }
+            for t in tickets
+        ],
+    }
+    click.echo(json.dumps(payload, indent=2))
+
+
+@main.command("validate")
+@click.option(
+    "--config-dir",
+    type=click.Path(exists=True, path_type=Path),
+    default=Path("config"),
+    show_default=True,
+    help="Directory containing harnesses.yaml, thresholds.yaml, and mcp_servers.json.",
+)
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional workspace directory whose DAG_PLAN.yaml / RESEARCH_REQUESTS.yaml to validate.",
+)
+def validate_cmd(config_dir: Path, workspace: Path | None) -> None:
+    """Validate framework configuration files and optional workspace artifacts."""
+    cfg_dir = config_dir.resolve()
+    harnesses_cfg = load_harnesses_config(cfg_dir / "harnesses.yaml")
+    thresholds_cfg = load_thresholds_config(cfg_dir / "thresholds.yaml")
+    mcp_cfg = load_mcp_servers_config(cfg_dir / "mcp_servers.json")
+
+    role_mcp_bindings = {
+        role_name: sorted(resolve_mcps_for_role(role_name, mcp_cfg, role_cfg).keys())
+        for role_name, role_cfg in sorted(harnesses_cfg.roles.items())
+    }
+    result: dict[str, object] = {
+        "configs_valid": True,
+        "roles": sorted(harnesses_cfg.roles.keys()),
+        "mcp_servers": {
+            name: {
+                "category": srv.category,
+                "access": srv.access,
+                "transport": srv.transport,
+                "enabled": srv.enabled,
+                **({"ingest_tool": srv.ingest_tool} if srv.ingest_tool else {}),
+            }
+            for name, srv in sorted(mcp_cfg.mcpServers.items())
+        },
+        "role_mcp_bindings": role_mcp_bindings,
+        "tier1_thresholds": {
+            "auto_approve": thresholds_cfg.tier1.auto_approve_threshold,
+            "escalate": thresholds_cfg.tier1.escalate_threshold,
+        },
+    }
+    if workspace is not None and (workspace / "DAG_PLAN.yaml").exists():
+        plan = load_dag_plan(workspace / "DAG_PLAN.yaml")
+        result["dag_nodes"] = [n.id for n in plan.nodes]
+    click.echo(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

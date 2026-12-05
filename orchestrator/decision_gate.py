@@ -1,0 +1,355 @@
+"""Tier-1 calibrated confidence gate (`DecisionGate`, Heuristic & Gemini evaluators)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from orchestrator.harness_adapter import AgentResult
+from orchestrator.schemas import DagNode, Tier1Config
+from orchestrator.telemetry import TelemetryManager
+
+
+class GateDecision(str, Enum):
+    """Routing outcomes produced by the Tier-1 Decision Gate."""
+
+    AUTO_APPROVE = "auto_approve"
+    ESCALATE_TIER2 = "escalate_tier2"
+    RETRY = "retry"
+    HALT_HUMAN_GATE = "halt_human_gate"
+
+
+@dataclass
+class Tier1Evaluation:
+    """Structured output of a Tier-1 rubric evaluation."""
+
+    confidence: float
+    decision: GateDecision
+    rationale: str
+    findings: list[str] = field(default_factory=list)
+    model: str = "heuristic"
+    duration_seconds: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+class BaseDecisionEvaluator(ABC):
+    """Abstract confidence scoring backend for Tier-1 verification."""
+
+    @abstractmethod
+    def score(
+        self,
+        *,
+        node: DagNode,
+        agent_result: AgentResult,
+        phase_dir: Path,
+        methodology_excerpt: str,
+        plot_paths: list[Path],
+    ) -> tuple[float, str, list[str], int, int]:
+        """Return `(confidence, rationale, findings, input_tokens, output_tokens)`."""
+
+
+class HeuristicDecisionEvaluator(BaseDecisionEvaluator):
+    """Deterministic offline rubric evaluator checking deliverables, logs, citations, and sanity."""
+
+    def score(
+        self,
+        *,
+        node: DagNode,
+        agent_result: AgentResult,
+        phase_dir: Path,
+        methodology_excerpt: str,
+        plot_paths: list[Path],
+    ) -> tuple[float, str, list[str], int, int]:
+        if not agent_result.success:
+            return (
+                0.20,
+                (
+                    f"Implementer failed for node '{node.id}': "
+                    f"{agent_result.error or agent_result.summary}"
+                ),
+                ["agent_execution_failed"],
+                200,
+                40,
+            )
+
+        override_conf = agent_result.metadata.get("tier1_confidence_override")
+        if isinstance(override_conf, (int, float)):
+            c = max(0.0, min(1.0, float(override_conf)))
+            return (c, "Explicit metadata confidence override", [], 150, 30)
+
+        findings: list[str] = []
+        score = 1.0
+
+        # 1. Deliverables existence and non-emptiness
+        missing: list[str] = []
+        empty: list[str] = []
+        for rel in node.deliverables:
+            target = phase_dir / rel
+            if not target.exists():
+                missing.append(rel)
+            elif target.is_file() and target.stat().st_size == 0:
+                empty.append(rel)
+
+        if missing:
+            score -= min(0.60, 0.30 * len(missing))
+            findings.append(f"Missing deliverables: {', '.join(missing)}")
+        if empty:
+            score -= min(0.30, 0.15 * len(empty))
+            findings.append(f"Empty deliverables: {', '.join(empty)}")
+
+        # 2. Smoke test verification
+        smoke_log = phase_dir / "smoke_test.log"
+        if not smoke_log.exists() and not agent_result.metadata.get("smoke_test_passed", False):
+            score -= 0.15
+            findings.append("No smoke_test.log found")
+
+        # 3. Citations grounded
+        if not agent_result.citations:
+            score -= 0.10
+            findings.append("No explicit literature/repo citations attached")
+
+        # 4. Statistical validation sanity check (stat_validation.json / fit_results.json)
+        stat_val_path = phase_dir / "stat_validation.json"
+        if stat_val_path.exists():
+            try:
+                sv = json.loads(stat_val_path.read_text(encoding="utf-8"))
+                pull = abs(float(sv.get("closure_pull", 0.0)))
+                if pull >= 2.0:
+                    score = min(score, 0.72)
+                    findings.append(
+                        f"Elevated closure_pull={pull:.2f} (>= 2.0) requires Tier-2 review"
+                    )
+            except (ValueError, json.JSONDecodeError):
+                score -= 0.25
+                findings.append("Malformed stat_validation.json")
+
+        fit_res_path = phase_dir / "fit_results.json"
+        if fit_res_path.exists():
+            try:
+                fr = json.loads(fit_res_path.read_text(encoding="utf-8"))
+                if int(fr.get("n_sideband", 1)) == 0:
+                    score = min(score, 0.70)
+                    findings.append("Zero sideband events detected in fit_results.json")
+            except (ValueError, json.JSONDecodeError):
+                score -= 0.25
+                findings.append("Malformed fit_results.json")
+
+        # 5. Plot deliverables exist if requested
+        for p in plot_paths:
+            if not p.exists() or p.stat().st_size == 0:
+                score -= 0.20
+                findings.append(f"Plot missing or empty: {p.name}")
+
+        confidence = max(0.0, min(1.0, round(score, 4)))
+        rationale = (
+            "All Tier-1 rubric checks passed."
+            if not findings
+            else "; ".join(findings)
+        )
+        return confidence, rationale, findings, 350, 80
+
+
+class GeminiDecisionEvaluator(BaseDecisionEvaluator):
+    """Calibrated Tier-1 evaluator calling the Gemini generateContent REST API."""
+
+    def __init__(self, model: str = "gemini-2.5-flash", timeout_seconds: int = 60) -> None:
+        self.model = model
+        self.timeout_seconds = timeout_seconds
+
+    def build_payload(
+        self,
+        *,
+        node: DagNode,
+        agent_result: AgentResult,
+        phase_dir: Path,
+        methodology_excerpt: str,
+        plot_paths: list[Path],
+    ) -> dict[str, Any]:
+        deliverable_status = {
+            rel: (phase_dir / rel).exists() for rel in node.deliverables
+        }
+        prompt_text = (
+            "You are a calibrated HEP Tier-1 Decision Gate evaluator.\n"
+            "Score the node deliverables from 0.0 to 1.0 against METHODOLOGY_SPEC.\n"
+            'Return strict JSON: '
+            '{"confidence": float, "rationale": str, "findings": [str]}.\n\n'
+            f"Node ID: {node.id}\n"
+            f"Node Description: {node.description}\n"
+            f"Agent Summary: {agent_result.summary}\n"
+            f"Agent Success: {agent_result.success}\n"
+            f"Deliverables Present: {json.dumps(deliverable_status)}\n"
+            f"Citations: {json.dumps(agent_result.citations)}\n"
+            f"Methodology Excerpt:\n{methodology_excerpt[:3000]}\n"
+        )
+        parts: list[dict[str, Any]] = [{"text": prompt_text}]
+        for plot in plot_paths:
+            if plot.exists() and plot.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                mime = "image/png" if plot.suffix.lower() == ".png" else "image/jpeg"
+                b64 = base64.b64encode(plot.read_bytes()).decode("ascii")
+                parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+
+        return {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "responseMimeType": "application/json",
+            },
+        }
+
+    def score(
+        self,
+        *,
+        node: DagNode,
+        agent_result: AgentResult,
+        phase_dir: Path,
+        methodology_excerpt: str,
+        plot_paths: list[Path],
+    ) -> tuple[float, str, list[str], int, int]:
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            # Safe fallback to heuristic evaluator when no key is provided
+            return HeuristicDecisionEvaluator().score(
+                node=node,
+                agent_result=agent_result,
+                phase_dir=phase_dir,
+                methodology_excerpt=methodology_excerpt,
+                plot_paths=plot_paths,
+            )
+
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:generateContent?key={api_key}"
+        )
+        payload = self.build_payload(
+            node=node,
+            agent_result=agent_result,
+            phase_dir=phase_dir,
+            methodology_excerpt=methodology_excerpt,
+            plot_paths=plot_paths,
+        )
+        with httpx.Client(timeout=self.timeout_seconds) as client:
+            resp = client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        usage = data.get("usageMetadata", {}) or {}
+        in_tok = int(usage.get("promptTokenCount", 0) or 0)
+        out_tok = int(usage.get("candidatesTokenCount", 0) or 0)
+
+        candidates = data.get("candidates", []) or []
+        text = candidates[0]["content"]["parts"][0]["text"]
+        parsed = json.loads(text)
+        confidence = max(0.0, min(1.0, float(parsed["confidence"])))
+        rationale = str(parsed.get("rationale", ""))
+        findings = [str(f) for f in parsed.get("findings", [])]
+        return confidence, rationale, findings, in_tok, out_tok
+
+
+class DecisionGate:
+    """Applies calibrated Tier-1 thresholds and records OTel `chat` spans."""
+
+    def __init__(
+        self,
+        config: Tier1Config,
+        evaluator: BaseDecisionEvaluator | None = None,
+        telemetry: TelemetryManager | None = None,
+    ) -> None:
+        self.config = config
+        if evaluator is not None:
+            self.evaluator = evaluator
+        elif config.evaluator == "gemini":
+            self.evaluator = GeminiDecisionEvaluator(
+                model=config.gemini_model,
+                timeout_seconds=config.timeout_seconds,
+            )
+        else:
+            self.evaluator = HeuristicDecisionEvaluator()
+        self.telemetry = telemetry
+
+    def route_confidence(self, confidence: float, *, mode: str) -> GateDecision:
+        """Map confidence score to deterministic routing decision."""
+        if confidence >= self.config.auto_approve_threshold:
+            return GateDecision.AUTO_APPROVE
+        if confidence >= self.config.escalate_threshold:
+            return GateDecision.ESCALATE_TIER2
+        if mode == "gated":
+            return GateDecision.HALT_HUMAN_GATE
+        return GateDecision.RETRY
+
+    def evaluate(
+        self,
+        *,
+        node: DagNode,
+        agent_result: AgentResult,
+        phase_dir: Path,
+        methodology_excerpt: str,
+        mode: str,
+        plot_paths: list[Path] | None = None,
+    ) -> Tier1Evaluation:
+        """Evaluate node deliverables and emit an OTel `chat` span."""
+        plots = plot_paths or [
+            phase_dir / rel
+            for rel in node.deliverables
+            if Path(rel).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".svg"}
+        ]
+        model_name = (
+            self.config.gemini_model
+            if isinstance(self.evaluator, GeminiDecisionEvaluator)
+            else "tier1-heuristic"
+        )
+
+        start = time.monotonic()
+        if self.telemetry is not None:
+            with self.telemetry.span_chat(model=model_name, node_id=node.id) as span:
+                conf, rationale, findings, in_tok, out_tok = self.evaluator.score(
+                    node=node,
+                    agent_result=agent_result,
+                    phase_dir=phase_dir,
+                    methodology_excerpt=methodology_excerpt,
+                    plot_paths=plots,
+                )
+                duration = time.monotonic() - start
+                decision = self.route_confidence(conf, mode=mode)
+                self.telemetry.record_usage(
+                    span,
+                    model=model_name,
+                    operation="chat",
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    duration_seconds=duration,
+                    extra_attributes={
+                        "hep.tier1.confidence": conf,
+                        "hep.tier1.decision": decision.value,
+                    },
+                )
+        else:
+            conf, rationale, findings, in_tok, out_tok = self.evaluator.score(
+                node=node,
+                agent_result=agent_result,
+                phase_dir=phase_dir,
+                methodology_excerpt=methodology_excerpt,
+                plot_paths=plots,
+            )
+            duration = time.monotonic() - start
+            decision = self.route_confidence(conf, mode=mode)
+
+        return Tier1Evaluation(
+            confidence=conf,
+            decision=decision,
+            rationale=rationale,
+            findings=findings,
+            model=model_name,
+            duration_seconds=duration,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+        )
