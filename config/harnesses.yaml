@@ -1,7 +1,7 @@
 # Role-to-harness mappings.
 # Each role may optionally override default MCP bindings from orchestrator/state_machine.py:
 #   mcp_categories: ["knowledgebase", "code_archaeology", "compute", "custom"]
-#   mcp_servers: ["treeref", "github", "gitlab", ...]   # explicit server names in mcp_servers.json
+#   mcp_servers: ["knowledgebase", "github", "gitlab", ...]   # explicit server names in mcp_servers.json
 #   mcp_max_access: "read_only" | "read_write"
 
 roles:

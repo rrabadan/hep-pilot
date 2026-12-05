@@ -27,7 +27,7 @@ def test_otel_genai_spans_and_jsonl_loggers(tmp_path: Path) -> None:
             output_tokens=30,
             duration_seconds=0.1,
         )
-    with tm.span_execute_tool(server_name="treeref", tool_name="query_section", node_id="n1"):
+    with tm.span_execute_tool(server_name="knowledgebase", tool_name="query_section", node_id="n1"):
         pass
     tm.shutdown()
 

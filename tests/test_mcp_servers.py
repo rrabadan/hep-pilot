@@ -96,11 +96,11 @@ def test_compute_backend_inspect_smoke_and_readonly(tmp_path: Path) -> None:
 def test_category_and_access_resolution_and_overrides(tmp_path: Path) -> None:
     cfg = McpServersConfig(
         mcpServers={
-            "treeref": McpServerConfig(
+            "knowledgebase": McpServerConfig(
                 category="knowledgebase",
                 access="read_only",
                 command="uv",
-                args=["--directory", "../treeref", "run", "treeref-mcp"],
+                args=["--directory", "../kb-service", "run", "kb-mcp"],
             ),
             "github": McpServerConfig(
                 category="code_archaeology",
@@ -155,9 +155,9 @@ def test_category_and_access_resolution_and_overrides(tmp_path: Path) -> None:
     assert set(impl.keys()) == {"compute-tools", "compute-args", "unrestricted-write"}
     assert impl["compute-tools"].allowed_tools == []
 
-    # Knowledgebase role gets treeref only (disabled-kb skipped)
+    # Knowledgebase role gets knowledgebase only (disabled-kb skipped)
     lit = resolve_role_mcp_servers(cfg, categories=["knowledgebase"], max_access="read_only")
-    assert list(lit.keys()) == ["treeref"]
+    assert list(lit.keys()) == ["knowledgebase"]
 
     # Explicit server override via RoleHarnessConfig
     role_cfg = RoleHarnessConfig(
@@ -167,7 +167,7 @@ def test_category_and_access_resolution_and_overrides(tmp_path: Path) -> None:
         mcp_max_access="read_only",
     )
     overridden = resolve_mcps_for_role("sub_literature_scout", cfg, role_cfg)
-    assert set(overridden.keys()) == {"treeref", "atlas-custom"}
+    assert set(overridden.keys()) == {"knowledgebase", "atlas-custom"}
 
     # Engine._mcp_for uses harnesses.yaml overrides
     harnesses = HarnessesConfig(
@@ -187,7 +187,7 @@ def test_category_and_access_resolution_and_overrides(tmp_path: Path) -> None:
         thresholds_config=ThresholdsConfig(),
         mcp_config=cfg,
     )
-    assert set(engine._mcp_for("sub_literature_scout").keys()) == {"treeref", "atlas-custom"}
+    assert set(engine._mcp_for("sub_literature_scout").keys()) == {"knowledgebase", "atlas-custom"}
     assert engine._mcp_for("lead_architect") == {}
 
 
@@ -197,8 +197,8 @@ def test_mcp_harness_dict_stripping_and_validation() -> None:
         access="read_only",
         transport="stdio",
         command="uv",
-        args=["run", "treeref-mcp"],
-        cwd="../treeref",
+        args=["run", "kb-mcp"],
+        cwd="../kb-service",
         env={"FOO": "bar"},
         read_only_tools=["list_docs"],
         description="internal metadata",
@@ -206,9 +206,9 @@ def test_mcp_harness_dict_stripping_and_validation() -> None:
     stdio_out = stdio_srv.to_harness_dict()
     assert stdio_out == {
         "command": "uv",
-        "args": ["run", "treeref-mcp"],
+        "args": ["run", "kb-mcp"],
         "env": {"FOO": "bar"},
-        "cwd": "../treeref",
+        "cwd": "../kb-service",
     }
 
     http_srv = McpServerConfig(
@@ -244,11 +244,11 @@ def test_mcp_harness_dict_stripping_and_validation() -> None:
 def test_write_scoped_mcp_json_strips_framework_keys(tmp_path: Path) -> None:
     dest = write_scoped_mcp_json(
         {
-            "treeref": McpServerConfig(
+            "knowledgebase": McpServerConfig(
                 category="knowledgebase",
                 access="read_only",
                 command="uv",
-                args=["--directory", "../treeref", "run", "treeref-mcp"],
+                args=["--directory", "../kb-service", "run", "kb-mcp"],
                 read_only_tools=["list_documents"],
                 ingest_tool="ingest_documents",
                 description="KB",
@@ -257,13 +257,13 @@ def test_write_scoped_mcp_json_strips_framework_keys(tmp_path: Path) -> None:
         tmp_path / "mcp.json",
     )
     written = json.loads(dest.read_text(encoding="utf-8"))
-    assert "category" not in written["mcpServers"]["treeref"]
-    assert "access" not in written["mcpServers"]["treeref"]
-    assert "ingest_tool" not in written["mcpServers"]["treeref"]
-    assert written["mcpServers"]["treeref"]["command"] == "uv"
+    assert "category" not in written["mcpServers"]["knowledgebase"]
+    assert "access" not in written["mcpServers"]["knowledgebase"]
+    assert "ingest_tool" not in written["mcpServers"]["knowledgebase"]
+    assert written["mcpServers"]["knowledgebase"]["command"] == "uv"
 
 
-def test_real_config_treeref_read_only_scoping() -> None:
+def test_real_config_knowledgebase_read_only_scoping() -> None:
     from orchestrator.schemas import load_harnesses_config, load_mcp_servers_config
 
     root = Path(__file__).resolve().parent.parent
@@ -273,17 +273,16 @@ def test_real_config_treeref_read_only_scoping() -> None:
     scout_mcps = resolve_mcps_for_role(
         "sub_literature_scout", mcp_cfg, harnesses.roles["sub_literature_scout"]
     )
-    assert list(scout_mcps.keys()) == ["treeref"]
-    assert scout_mcps["treeref"].access == "read_only"
-    assert "ingest_documents" not in scout_mcps["treeref"].allowed_tools
-    assert "request_indexing" not in scout_mcps["treeref"].allowed_tools
-    assert "list_documents" in scout_mcps["treeref"].allowed_tools
+    assert list(scout_mcps.keys()) == ["knowledgebase"]
+    assert scout_mcps["knowledgebase"].access == "read_only"
+    assert "ingest_documents" not in scout_mcps["knowledgebase"].allowed_tools
+    assert "list_documents" in scout_mcps["knowledgebase"].allowed_tools
 
     rev_mcps = resolve_mcps_for_role(
         "adversarial_reviewer", mcp_cfg, harnesses.roles["adversarial_reviewer"]
     )
-    assert list(rev_mcps.keys()) == ["treeref"]
-    assert "ingest_documents" not in rev_mcps["treeref"].allowed_tools
+    assert list(rev_mcps.keys()) == ["knowledgebase"]
+    assert "ingest_documents" not in rev_mcps["knowledgebase"].allowed_tools
 
 
 def test_mcp_stdio_discovery_and_allowed_tools_enforcement() -> None:
@@ -292,7 +291,7 @@ def test_mcp_stdio_discovery_and_allowed_tools_enforcement() -> None:
 
     full_cfg = McpServersConfig(
         mcpServers={
-            "treeref-ref": McpServerConfig(
+            "kb-ref": McpServerConfig(
                 category="knowledgebase",
                 access="read_only",
                 command=sys.executable,
@@ -324,9 +323,9 @@ def test_mcp_stdio_discovery_and_allowed_tools_enforcement() -> None:
     )
     client = McpToolClient(servers=lit_servers, cwd=repo_root)
     discovered = client.discover_tools()
-    tool_names = [t["name"] for t in discovered["treeref-ref"]]
+    tool_names = [t["name"] for t in discovered["kb-ref"]]
     assert set(tool_names) >= {"list_documents", "get_toc", "query_section", "extract_table"}
 
-    docs_res = client.call_tool("treeref-ref", "list_documents", {"tier": "core"})
+    docs_res = client.call_tool("kb-ref", "list_documents", {"tier": "core"})
     assert isinstance(docs_res, dict)
     assert docs_res["documents"][0]["doc_id"] == "core_cms_z_mumu_an"

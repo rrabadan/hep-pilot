@@ -1,33 +1,20 @@
 {
   "mcpServers": {
-    "treeref": {
+    "knowledgebase": {
       "category": "knowledgebase",
       "access": "read_write",
       "transport": "stdio",
-      "command": "uv",
-      "args": [
-        "--directory",
-        "../treeref",
-        "run",
-        "python",
-        "-m",
-        "service.server",
-        "--transport",
-        "stdio"
-      ],
+      "command": "knowledgebase-mcp",
+      "args": [],
       "read_only_tools": [
         "list_documents",
-        "search_tree",
+        "search",
         "get_document",
-        "get_document_structure",
-        "get_page_content",
-        "get_references",
-        "get_citations",
-        "indexing_status"
+        "get_section"
       ],
       "ingest_tool": "ingest_documents",
       "env": {},
-      "description": "Independent local PageIndex / treeref knowledgebase MCP server (read-only tools scoped for subagents; ingest_documents orchestrator-only)."
+      "description": "Independent knowledgebase MCP server (PageIndex, standard RAG, GraphRAG, etc.) backed by an existing literature store with optional orchestrator-only ingestion for ANALYSIS_INPUT.yaml references."
     },
     "github": {
       "category": "code_archaeology",

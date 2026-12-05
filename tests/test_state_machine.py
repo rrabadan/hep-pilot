@@ -265,7 +265,7 @@ def test_phase0_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Pa
     # 1. Stdio transport passes local path directly
     stdio_cfg = McpServersConfig(
         mcpServers={
-            "treeref": McpServerConfig(
+            "knowledgebase": McpServerConfig(
                 category="knowledgebase",
                 access="read_write",
                 transport="stdio",
@@ -288,7 +288,7 @@ def test_phase0_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Pa
     eng_stdio.run(goal=manifest.goal, analysis_input=manifest)
     assert len(fake_stdio.calls) == 1
     srv, tool, args = fake_stdio.calls[0]
-    assert (srv, tool) == ("treeref", "ingest_documents")
+    assert (srv, tool) == ("knowledgebase", "ingest_documents")
     assert args["documents"][0]["source"] == str(local_pdf.resolve())
     assert "content_base64" not in args["documents"][0]
     assert args["documents"][0]["tags"] == ["core"]
@@ -296,7 +296,7 @@ def test_phase0_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Pa
     assert args["documents"][1]["tags"] == ["broad", "pdg"]
 
     idx_refs = load_indexed_references(ws_stdio / "INDEXED_REFERENCES.yaml")
-    assert idx_refs.server == "treeref"
+    assert idx_refs.server == "knowledgebase"
     assert [r.doc_id for r in idx_refs.references] == ["CMS-AN-TEST.pdf", "2643451.pdf"]
 
     # 2. Streamable HTTP transport auto-encodes local PDF as base64
@@ -306,7 +306,7 @@ def test_phase0_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Pa
                 category="knowledgebase",
                 access="read_write",
                 transport="streamable_http",
-                url="https://treeref.example.org/mcp",
+                url="https://kb.example.org/mcp",
                 ingest_tool="ingest_documents",
             )
         }
