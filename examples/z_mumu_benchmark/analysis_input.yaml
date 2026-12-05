@@ -1,0 +1,28 @@
+analysis_name: z_mumu_benchmark
+goal: "Measure Z -> mu+ mu- invariant mass peak and fiducial cross section"
+
+references:
+  core:
+    - source: "examples/z_mumu_benchmark/literature/core_cms_z_mumu_an.md"
+      doc_id: "core_cms_z_mumu_an"
+      kind: "internal_note"
+      tags: ["z_mumu", "baseline"]
+      notes: "Baseline muon kinematics, [60, 120] GeV mass window, and systematic model"
+  broad:
+    - source: "examples/z_mumu_benchmark/literature/broad_pdg_z_boson.md"
+      doc_id: "broad_pdg_z_boson"
+      kind: "paper"
+      tags: ["pdg"]
+      notes: "PDG Z boson pole mass and width"
+
+reference_repos:
+  - url: "examples/z_mumu_benchmark/reference_repo"
+    provider: "local"
+    ref: "main"
+    focus: ["selection.py", "scale_factors.h"]
+    notes: "Reference dimuon mass formula and muon ID/ISO scale factors"
+
+datasets:
+  - path: "examples/z_mumu_benchmark/data/events.json"
+    tree: "Events"
+    notes: "Synthetic 400-event Z->mumu benchmark dataset"

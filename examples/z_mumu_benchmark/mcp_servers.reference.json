@@ -1,0 +1,55 @@
+{
+  "mcpServers": {
+    "reference-pageindex": {
+      "category": "knowledgebase",
+      "access": "read_only",
+      "transport": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "python",
+        "-m",
+        "examples.reference_mcp_servers.pageindex_server",
+        "--docs-dir",
+        "examples/z_mumu_benchmark/literature"
+      ],
+      "env": {},
+      "description": "Optional reference PageIndex template over the Z->mumu benchmark literature."
+    },
+    "reference-repo-archaeology": {
+      "category": "code_archaeology",
+      "access": "read_only",
+      "transport": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "python",
+        "-m",
+        "examples.reference_mcp_servers.repo_archaeology_server",
+        "--repo-root",
+        "examples/z_mumu_benchmark/reference_repo"
+      ],
+      "env": {},
+      "description": "Optional reference code-archaeology template over the Z->mumu benchmark repo."
+    },
+    "reference-compute": {
+      "category": "compute",
+      "access": "read_write",
+      "transport": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "python",
+        "-m",
+        "examples.reference_mcp_servers.compute_server",
+        "--data-root",
+        "examples/z_mumu_benchmark/data"
+      ],
+      "read_only_args": [
+        "--read-only"
+      ],
+      "env": {},
+      "description": "Optional reference compute template over the Z->mumu benchmark data."
+    }
+  }
+}
