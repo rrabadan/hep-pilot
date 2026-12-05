@@ -1,0 +1,12 @@
+tier1:
+  auto_approve_threshold: 0.90
+  escalate_threshold: 0.50
+  evaluator: heuristic # heuristic | gemini
+  gemini_model: gemini-2.5-flash
+  timeout_seconds: 60
+
+guardrails:
+  max_retries_per_node: 3
+  max_regressions_per_node: 3
+  max_total_cost_usd: 25.0
+  max_parallel_subagents: 4

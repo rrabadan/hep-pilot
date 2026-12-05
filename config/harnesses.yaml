@@ -1,0 +1,62 @@
+# Role-to-harness mappings.
+# Each role may optionally override default MCP bindings from orchestrator/state_machine.py:
+#   mcp_categories: ["knowledgebase", "code_archaeology", "compute", "custom"]
+#   mcp_servers: ["treeref", "github", "gitlab", ...]   # explicit server names in mcp_servers.json
+#   mcp_max_access: "read_only" | "read_write"
+
+roles:
+  lead_architect:
+    adapter: claude_code
+    model: claude-sonnet-4-20250514
+    command: claude
+    args_template: []
+    timeout_seconds: 300
+    input_cost_per_1m: 3.0
+    output_cost_per_1m: 15.0
+
+  sub_literature_scout:
+    adapter: claude_code
+    model: claude-haiku-4-5-20251001
+    command: claude
+    args_template: []
+    timeout_seconds: 180
+    input_cost_per_1m: 0.8
+    output_cost_per_1m: 4.0
+
+  sub_code_archaeologist:
+    adapter: claude_code
+    model: claude-haiku-4-5-20251001
+    command: claude
+    args_template: []
+    timeout_seconds: 180
+    input_cost_per_1m: 0.8
+    output_cost_per_1m: 4.0
+
+  sub_data_profiler:
+    adapter: claude_code
+    model: claude-haiku-4-5-20251001
+    command: claude
+    args_template: []
+    timeout_seconds: 180
+    input_cost_per_1m: 0.8
+    output_cost_per_1m: 4.0
+
+  implementer:
+    adapter: claude_code
+    model: claude-sonnet-4-20250514
+    command: claude
+    args_template: []
+    timeout_seconds: 600
+    input_cost_per_1m: 3.0
+    output_cost_per_1m: 15.0
+
+  adversarial_reviewer:
+    # Different model family from implementer to avoid correlated blind spots
+    adapter: generic_cli
+    model: gemini-2.5-pro
+    command: gemini
+    args_template: ["-p", "{prompt}"]
+    prompt_mode: arg
+    timeout_seconds: 300
+    input_cost_per_1m: 1.25
+    output_cost_per_1m: 10.0

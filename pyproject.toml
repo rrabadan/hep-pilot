@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hep-agent-framework"
+version = "0.1.0"
+description = "Harness-Agnostic Autonomous High Energy Physics Analysis Framework"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "pyyaml>=6.0",
+    "pydantic>=2.7",
+    "click>=8.1",
+    "httpx>=0.27",
+    "mcp>=1.0",
+    "opentelemetry-api>=1.25",
+    "opentelemetry-sdk>=1.25",
+    "opentelemetry-exporter-otlp-proto-http>=1.25",
+    "opentelemetry-semantic-conventions>=0.46b0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+hep-orchestrator = "orchestrator.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["orchestrator"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
