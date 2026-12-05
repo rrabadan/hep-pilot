@@ -1,0 +1,328 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from orchestrator.harness_adapter import AgentResult
+from orchestrator.schemas import (
+    DagNode,
+    DagPlan,
+    GuardrailsConfig,
+    HarnessesConfig,
+    McpServersConfig,
+    NodeStatus,
+    RegressionTicket,
+    RoleHarnessConfig,
+    ThresholdsConfig,
+    Tier1Config,
+    append_regression_ticket,
+    load_dag_plan,
+)
+from orchestrator.state_machine import OrchestratorEngine
+
+
+def _mock_harnesses() -> HarnessesConfig:
+    roles = {
+        r: RoleHarnessConfig(
+            adapter="mock", model=f"mock-{r}", input_cost_per_1m=1.0, output_cost_per_1m=2.0
+        )
+        for r in [
+            "lead_architect",
+            "sub_literature_scout",
+            "sub_code_archaeologist",
+            "sub_data_profiler",
+            "implementer",
+            "adversarial_reviewer",
+        ]
+    }
+    return HarnessesConfig(roles=roles)
+
+
+def test_gated_pause_and_resume_approve_gate(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=McpServersConfig(),
+        mode="gated",
+        override_adapter="mock",
+    )
+    plan = engine.run(goal="Measure Z -> mu+ mu-")
+    assert not plan.is_complete()
+    assert plan.get_node("event_selection").status == NodeStatus.APPROVED
+    assert plan.get_node("stat_fit").status == NodeStatus.APPROVED
+    assert plan.get_node("final_plots").status == NodeStatus.HALTED_HUMAN_GATE
+
+    # Resume and approve final_plots human gate
+    engine2 = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=McpServersConfig(),
+        mode="gated",
+        override_adapter="mock",
+    )
+    plan2 = engine2.run(goal="Measure Z -> mu+ mu-", resume=True, approved_gates={"final_plots"})
+    assert plan2.is_complete()
+    assert plan2.get_node("final_plots").status == NodeStatus.APPROVED
+
+
+def test_retry_guardrail_exceeded(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+
+    def always_fail(role_prompt, ctx, skills, mcps):
+        return AgentResult(success=False, summary="boom", error="synthetic failure")
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(
+            guardrails=GuardrailsConfig(max_retries_per_node=1, max_regressions_per_node=2)
+        ),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={"implementer": always_fail},
+    )
+    with pytest.raises(RuntimeError, match="max_retries_per_node"):
+        engine.run(goal="Fail test")
+    plan = load_dag_plan(ws / "DAG_PLAN.yaml")
+    assert plan.get_node("event_selection").status == NodeStatus.FAILED
+
+
+def test_cost_budget_guardrail_exceeded(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+
+    def expensive(role_prompt, ctx, skills, mcps):
+        out = ws / "RESEARCH_REQUESTS.yaml"
+        out.write_text("goal: x\nliterature_queries: []\ncode_archaeology_queries: []\n")
+        return AgentResult(success=True, summary="expensive", cost_usd=50.0, output_files=[out])
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(
+            guardrails=GuardrailsConfig(max_total_cost_usd=10.0)
+        ),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={"lead_architect": expensive},
+    )
+    with pytest.raises(RuntimeError, match="max_total_cost_usd|total cost"):
+        engine.run(goal="Budget test")
+
+
+def test_regression_invalidation_archives_downstream(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    seen_tickets: list[str] = []
+
+    def custom_impl(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "out.txt").write_text(f"ran {ctx.node_id}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        if ctx.node_id == "event_selection":
+            seen_tickets.extend(t.ticket_id for t in ctx.open_tickets)
+            return AgentResult(
+                success=True,
+                summary="selected",
+                citations=["core §2"],
+                metadata={"tier1_confidence_override": 0.95},
+            )
+        # First run of stat_fit gets escalated to Tier-2
+        conf = 0.70 if not seen_tickets else 0.96
+        return AgentResult(
+            success=True,
+            summary="fitted",
+            citations=["core §3"],
+            metadata={"tier1_confidence_override": conf},
+        )
+
+    def custom_rev(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text("REGRESSED", encoding="utf-8")
+        append_regression_ticket(
+            RegressionTicket(
+                ticket_id="REG-UP-01",
+                source_node="stat_fit",
+                target_node="event_selection",
+                summary="Fix upstream binning",
+                requested_fix="Use 2 GeV bins",
+            ),
+            ws / "REGRESSION_TICKETS.md",
+        )
+        return AgentResult(success=True, summary="regressed", metadata={"verdict": "regressed"})
+
+    def custom_arch(role_prompt, ctx, skills, mcps):
+        if ctx.pass_name == "pass1":
+            (ws / "RESEARCH_REQUESTS.yaml").write_text(
+                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n",
+                encoding="utf-8",
+            )
+            return AgentResult(success=True, summary="p1")
+        (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+        plan = DagPlan(
+            analysis_name="reg_test",
+            goal="g",
+            nodes=[
+                DagNode(
+                    id="event_selection", name="Sel", description="sel", deliverables=["out.txt"]
+                ),
+                DagNode(
+                    id="stat_fit",
+                    name="Fit",
+                    description="fit",
+                    depends_on=["event_selection"],
+                    deliverables=["out.txt"],
+                ),
+            ],
+        )
+        from orchestrator.schemas import save_dag_plan
+
+        save_dag_plan(plan, ws / "DAG_PLAN.yaml")
+        return AgentResult(success=True, summary="p2")
+
+    def custom_profiler(role_prompt, ctx, skills, mcps):
+        (ws / "DATA_PROFILE.md").write_text("# Data\n", encoding="utf-8")
+        return AgentResult(success=True, summary="dp")
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={
+            "lead_architect": custom_arch,
+            "sub_data_profiler": custom_profiler,
+            "implementer": custom_impl,
+            "adversarial_reviewer": custom_rev,
+        },
+    )
+    plan = engine.run(goal="Regression routing test")
+    assert plan.is_complete()
+    assert plan.get_node("event_selection").regression_count == 1
+    assert "REG-UP-01" in seen_tickets
+    invalidated = list((ws / ".invalidated").glob("*REG-UP-01"))
+    assert len(invalidated) == 1
+    assert (invalidated[0] / "event_selection" / "out.txt").exists()
+    assert (invalidated[0] / "stat_fit" / "out.txt").exists()
+
+    prov_entries = [json.loads(line) for line in (ws / "provenance.jsonl").read_text().splitlines()]
+    assert len(prov_entries) >= 3
+
+
+def test_phase0_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Path) -> None:
+    import base64
+
+    from orchestrator.schemas import (
+        AnalysisInput,
+        McpServerConfig,
+        ReferenceDocument,
+        ReferenceSpec,
+        load_indexed_references,
+    )
+
+    repo_root = Path(__file__).resolve().parent.parent
+    local_pdf = tmp_path / "CMS-AN-TEST.pdf"
+    pdf_bytes = b"%PDF-1.4\n%%EOF\n"
+    local_pdf.write_bytes(pdf_bytes)
+
+    manifest = AnalysisInput(
+        analysis_name="ingest_test",
+        goal="Test agnostic Phase 0 ingestion",
+        references=ReferenceSpec(
+            core=[ReferenceDocument(source=str(local_pdf), notes="Core AN")],
+            broad=[ReferenceDocument(source="inspire:2643451", tags=["pdg"])],
+        ),
+    )
+
+    class FakeMcpClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict]] = []
+
+        def call_tool(self, server_name: str, tool_name: str, arguments: dict, *, node_id: str):
+            self.calls.append((server_name, tool_name, arguments))
+            return {
+                "results": [
+                    {"source": str(local_pdf), "doc_id": "CMS-AN-TEST.pdf", "status": "indexed"},
+                    {"source": "inspire:2643451", "doc_id": "2643451.pdf", "status": "indexed"},
+                ]
+            }
+
+    # 1. Stdio transport passes local path directly
+    stdio_cfg = McpServersConfig(
+        mcpServers={
+            "treeref": McpServerConfig(
+                category="knowledgebase",
+                access="read_write",
+                transport="stdio",
+                command="uv",
+                ingest_tool="ingest_documents",
+            )
+        }
+    )
+    fake_stdio = FakeMcpClient()
+    ws_stdio = tmp_path / "ws_stdio"
+    eng_stdio = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws_stdio,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=stdio_cfg,
+        override_adapter="mock",
+        mcp_client=fake_stdio,  # type: ignore[arg-type]
+    )
+    eng_stdio.run(goal=manifest.goal, analysis_input=manifest)
+    assert len(fake_stdio.calls) == 1
+    srv, tool, args = fake_stdio.calls[0]
+    assert (srv, tool) == ("treeref", "ingest_documents")
+    assert args["documents"][0]["source"] == str(local_pdf.resolve())
+    assert "content_base64" not in args["documents"][0]
+    assert args["documents"][0]["tags"] == ["core"]
+    assert args["documents"][1]["source"] == "inspire:2643451"
+    assert args["documents"][1]["tags"] == ["broad", "pdg"]
+
+    idx_refs = load_indexed_references(ws_stdio / "INDEXED_REFERENCES.yaml")
+    assert idx_refs.server == "treeref"
+    assert [r.doc_id for r in idx_refs.references] == ["CMS-AN-TEST.pdf", "2643451.pdf"]
+
+    # 2. Streamable HTTP transport auto-encodes local PDF as base64
+    http_cfg = McpServersConfig(
+        mcpServers={
+            "remote-kb": McpServerConfig(
+                category="knowledgebase",
+                access="read_write",
+                transport="streamable_http",
+                url="https://treeref.example.org/mcp",
+                ingest_tool="ingest_documents",
+            )
+        }
+    )
+    fake_http = FakeMcpClient()
+    ws_http = tmp_path / "ws_http"
+    eng_http = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws_http,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=http_cfg,
+        override_adapter="mock",
+        mcp_client=fake_http,  # type: ignore[arg-type]
+    )
+    eng_http.run(goal=manifest.goal, analysis_input=manifest)
+    http_doc0 = fake_http.calls[0][2]["documents"][0]
+    assert http_doc0["filename"] == "CMS-AN-TEST.pdf"
+    assert base64.b64decode(http_doc0["content_base64"]) == pdf_bytes

@@ -1,0 +1,202 @@
+from pathlib import Path
+
+import pytest
+
+from orchestrator.schemas import (
+    AnalysisInput,
+    CodeArchaeologyQuery,
+    DagNode,
+    DagPlan,
+    DataProfileRequest,
+    DatasetInput,
+    DecisionLogEntry,
+    IndexedReference,
+    IndexedReferences,
+    LiteratureQuery,
+    NodeStatus,
+    ProvenanceEntry,
+    ReferenceDocument,
+    ReferenceRepo,
+    ReferenceSpec,
+    RegressionTicket,
+    ResearchRequests,
+    append_jsonl,
+    append_regression_ticket,
+    load_analysis_input,
+    load_dag_plan,
+    load_indexed_references,
+    load_research_requests,
+    mark_tickets_resolved,
+    parse_regression_tickets,
+    save_analysis_input,
+    save_dag_plan,
+    save_indexed_references,
+    save_research_requests,
+)
+
+
+def test_research_requests_roundtrip(tmp_path: Path) -> None:
+    req = ResearchRequests(
+        goal="Measure Z -> mu+ mu- cross section",
+        literature_queries=[
+            LiteratureQuery(
+                id="q1",
+                topic="Selection",
+                query="muon cuts",
+                pinned_refs=["core_cms_z_mumu_an"],
+                required_outputs=["cutflow"],
+            )
+        ],
+        code_archaeology_queries=[
+            CodeArchaeologyQuery(id="c1", feature="SF", query="muon_id_sf", target_hints=["sf.h"])
+        ],
+        data_profile_request=DataProfileRequest(
+            data_paths=["data/events.json"], expected_trees=["Events"]
+        ),
+    )
+    out = tmp_path / "RESEARCH_REQUESTS.yaml"
+    save_research_requests(req, out)
+    loaded = load_research_requests(out)
+    assert loaded == req
+
+
+def test_dag_plan_validation_and_graph_queries(tmp_path: Path) -> None:
+    plan = DagPlan(
+        analysis_name="test",
+        goal="goal",
+        nodes=[
+            DagNode(id="n1", name="N1", description="d1", depends_on=[]),
+            DagNode(id="n2", name="N2", description="d2", depends_on=["n1"]),
+            DagNode(id="n3", name="N3", description="d3", depends_on=["n2"]),
+        ],
+    )
+    assert plan.topological_order() == ["n1", "n2", "n3"]
+    assert plan.downstream_nodes("n1") == ["n2", "n3"]
+    assert [n.id for n in plan.ready_nodes()] == ["n1"]
+
+    out = tmp_path / "DAG_PLAN.yaml"
+    save_dag_plan(plan, out)
+    loaded = load_dag_plan(out)
+    assert loaded.get_node("n2").status == NodeStatus.PENDING
+
+
+def test_dag_plan_rejects_cycles_and_missing_deps() -> None:
+    with pytest.raises(ValueError, match="Cycle detected"):
+        DagPlan(
+            analysis_name="cyc",
+            goal="g",
+            nodes=[
+                DagNode(id="a", name="A", description="a", depends_on=["b"]),
+                DagNode(id="b", name="B", description="b", depends_on=["a"]),
+            ],
+        )
+
+    with pytest.raises(ValueError, match="unknown node"):
+        DagPlan(
+            analysis_name="missing",
+            goal="g",
+            nodes=[DagNode(id="a", name="A", description="a", depends_on=["nope"])],
+        )
+
+
+def test_regression_tickets_parse_append_and_resolve(tmp_path: Path) -> None:
+    tickets_path = tmp_path / "REGRESSION_TICKETS.md"
+    t1 = RegressionTicket(
+        ticket_id="REG-001",
+        status="open",
+        source_node="stat_fit",
+        target_node="event_selection",
+        severity="critical",
+        summary="Mass window truncated",
+        evidence="n_sideband=0",
+        requested_fix="Use [60, 120] GeV",
+    )
+    append_regression_ticket(t1, tickets_path)
+    parsed = parse_regression_tickets(tickets_path)
+    assert len(parsed) == 1
+    assert parsed[0].ticket_id == "REG-001"
+    assert parsed[0].status == "open"
+
+    resolved = mark_tickets_resolved("event_selection", tickets_path)
+    assert resolved == ["REG-001"]
+    assert parse_regression_tickets(tickets_path)[0].status == "resolved"
+
+
+def test_jsonl_append_logs(tmp_path: Path) -> None:
+    dlog = tmp_path / "DECISION_LOG.jsonl"
+    plog = tmp_path / "provenance.jsonl"
+    append_jsonl(
+        DecisionLogEntry(
+            node_id="n1",
+            agent_role="implementer",
+            proposal="Use 25 GeV muon pT cut",
+            alternatives_rejected=["20 GeV"],
+            citations=["core_cms_z_mumu_an §2 | Table 1"],
+            tier1_confidence=0.95,
+            tier2_verdict="auto_approved_tier1",
+        ),
+        dlog,
+    )
+    append_jsonl(
+        ProvenanceEntry(
+            node_id="n1",
+            git_commit="abc123",
+            data_hashes={"events.json": "deadbeef"},
+            artifact_hashes={"cutflow.json": "cafebabe"},
+            command="hep-orchestrator run",
+            status="approved",
+        ),
+        plog,
+    )
+    assert len(dlog.read_text().splitlines()) == 1
+    assert len(plog.read_text().splitlines()) == 1
+
+
+def test_analysis_input_and_indexed_references_roundtrip(tmp_path: Path) -> None:
+    manifest = AnalysisInput(
+        analysis_name="zmm_run3",
+        goal="Measure Z -> mu+ mu-",
+        references=ReferenceSpec(
+            core=[ReferenceDocument(source="notes/CMS-AN.pdf", tags=["zmm"])],
+            broad=[ReferenceDocument(source="inspire:2643451", doc_id="pdg_2024")],
+        ),
+        reference_repos=[
+            ReferenceRepo(
+                url="https://gitlab.cern.ch/cms/zmm",
+                provider="gitlab",
+                ref="v1.2.0",
+                focus=["selection/"],
+            )
+        ],
+        datasets=[DatasetInput(path="/eos/cms/data.root", tree="Events")],
+    )
+    in_path = tmp_path / "ANALYSIS_INPUT.yaml"
+    save_analysis_input(manifest, in_path)
+    assert load_analysis_input(in_path) == manifest
+
+    cq = CodeArchaeologyQuery(
+        id="c1",
+        feature="SF",
+        query="muon sf",
+        repo_url="https://gitlab.cern.ch/cms/zmm",
+        provider="gitlab",
+        ref="v1.2.0",
+        focus=["selection/"],
+    )
+    assert cq.ref == "v1.2.0"
+
+    idx = IndexedReferences(
+        server="treeref",
+        references=[
+            IndexedReference(
+                source="notes/CMS-AN.pdf",
+                tier="core",
+                doc_id="CMS-AN.pdf",
+                status="indexed",
+                sha256="deadbeef",
+            )
+        ],
+    )
+    idx_path = tmp_path / "INDEXED_REFERENCES.yaml"
+    save_indexed_references(idx, idx_path)
+    assert load_indexed_references(idx_path) == idx
