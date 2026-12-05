@@ -29,6 +29,10 @@ from orchestrator.schemas import (
     HarnessesConfig,
     IndexedReference,
     IndexedReferences,
+    IngestDocumentItem,
+    IngestRequest,
+    IngestResponse,
+    IngestResultItem,
     McpServerConfig,
     McpServersConfig,
     NodeStatus,
@@ -369,31 +373,49 @@ class OrchestratorEngine:
 
         if should_call_mcp and ingestor is not None:
             server_name, srv = ingestor
-            docs_payload: list[dict[str, Any]] = []
+            docs_items: list[IngestDocumentItem] = []
             local_hashes: list[str | None] = []
             for tier, ref in tagged_refs:
-                item: dict[str, Any] = {
-                    "tags": sorted({tier, *ref.tags}),
-                    "force": ref.force,
-                }
-                if ref.kind:
-                    item["kind"] = ref.kind
+                tags = sorted({tier, *ref.tags})
                 local_path = self._resolve_local_ref_path(ref.source)
                 if local_path is not None:
                     local_hashes.append(sha256_file(local_path))
                     if srv.transport in ("streamable_http", "sse"):
-                        item["filename"] = ref.doc_id or local_path.name
-                        item["content_base64"] = base64.b64encode(
-                            local_path.read_bytes()
-                        ).decode("ascii")
-                        item["source"] = ref.source
+                        docs_items.append(
+                            IngestDocumentItem(
+                                source=ref.source,
+                                filename=ref.doc_id or local_path.name,
+                                content_base64=base64.b64encode(
+                                    local_path.read_bytes()
+                                ).decode("ascii"),
+                                tags=tags,
+                                kind=ref.kind,
+                                force=ref.force,
+                            )
+                        )
                     else:
-                        item["source"] = str(local_path)
+                        docs_items.append(
+                            IngestDocumentItem(
+                                source=str(local_path),
+                                tags=tags,
+                                kind=ref.kind,
+                                force=ref.force,
+                            )
+                        )
                 else:
                     local_hashes.append(None)
-                    item["source"] = ref.source
-                docs_payload.append(item)
+                    docs_items.append(
+                        IngestDocumentItem(
+                            source=ref.source,
+                            tags=tags,
+                            kind=ref.kind,
+                            force=ref.force,
+                        )
+                    )
 
+            payload = IngestRequest(documents=docs_items).model_dump(
+                mode="json", exclude_none=True
+            )
             client = self.mcp_client or McpToolClient(
                 servers={server_name: srv},
                 telemetry=self.telemetry,
@@ -402,24 +424,28 @@ class OrchestratorEngine:
             raw_resp = client.call_tool(
                 server_name,
                 srv.ingest_tool or "ingest_documents",
-                {"documents": docs_payload},
+                payload,
                 node_id="phase0_ingest",
             )
             if isinstance(raw_resp, str):
                 raw_resp = json.loads(raw_resp)
-            resp_results = (raw_resp or {}).get("results", []) if isinstance(raw_resp, dict) else []
+            resp_results = (
+                IngestResponse.model_validate(raw_resp).results
+                if isinstance(raw_resp, dict)
+                else []
+            )
 
             for idx, (tier, ref) in enumerate(tagged_refs):
-                rec = resp_results[idx] if idx < len(resp_results) else {}
+                rec = resp_results[idx] if idx < len(resp_results) else IngestResultItem()
                 idx_entries.append(
                     IndexedReference(
                         source=ref.source,
                         tier=tier,  # type: ignore[arg-type]
-                        doc_id=str(rec.get("doc_id") or ref.doc_id or ref.source),
-                        status=str(rec.get("status") or "unknown"),
+                        doc_id=str(rec.doc_id or ref.doc_id or ref.source),
+                        status=str(rec.status or "unknown"),
                         sha256=local_hashes[idx],
                         notes=ref.notes,
-                        error=rec.get("error"),
+                        error=rec.error,
                     )
                 )
         else:

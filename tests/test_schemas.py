@@ -12,6 +12,9 @@ from orchestrator.schemas import (
     DecisionLogEntry,
     IndexedReference,
     IndexedReferences,
+    IngestDocumentItem,
+    IngestRequest,
+    IngestResponse,
     LiteratureQuery,
     NodeStatus,
     ProvenanceEntry,
@@ -186,7 +189,7 @@ def test_analysis_input_and_indexed_references_roundtrip(tmp_path: Path) -> None
     assert cq.ref == "v1.2.0"
 
     idx = IndexedReferences(
-        server="treeref",
+        server="knowledgebase",
         references=[
             IndexedReference(
                 source="notes/CMS-AN.pdf",
@@ -200,3 +203,50 @@ def test_analysis_input_and_indexed_references_roundtrip(tmp_path: Path) -> None
     idx_path = tmp_path / "INDEXED_REFERENCES.yaml"
     save_indexed_references(idx, idx_path)
     assert load_indexed_references(idx_path) == idx
+
+
+def test_ingest_wire_contract_serialization_and_parsing() -> None:
+    req = IngestRequest(
+        documents=[
+            IngestDocumentItem(source="inspire:2643451", tags=["broad", "pdg"]),
+            IngestDocumentItem(
+                source="./papers/CMS-AN.pdf",
+                filename="CMS-AN.pdf",
+                content_base64="JVBERi0=",
+                tags=["core"],
+                kind="internal_note",
+                force=True,
+            ),
+        ]
+    )
+    payload = req.model_dump(mode="json", exclude_none=True)
+    assert payload == {
+        "documents": [
+            {"source": "inspire:2643451", "tags": ["broad", "pdg"], "force": False},
+            {
+                "source": "./papers/CMS-AN.pdf",
+                "filename": "CMS-AN.pdf",
+                "content_base64": "JVBERi0=",
+                "tags": ["core"],
+                "kind": "internal_note",
+                "force": True,
+            },
+        ]
+    }
+
+    parsed = IngestResponse.model_validate(
+        {
+            "results": [
+                {"doc_id": "2643451.pdf", "status": "already_indexed", "chunks": 18},
+                {"status": "error", "error": "Invalid PDF"},
+            ],
+            "backend": "vector_rag",
+        }
+    )
+    assert len(parsed.results) == 2
+    assert parsed.results[0].doc_id == "2643451.pdf"
+    assert parsed.results[0].status == "already_indexed"
+    assert parsed.results[0].model_extra == {"chunks": 18}
+    assert parsed.results[1].doc_id is None
+    assert parsed.results[1].error == "Invalid PDF"
+    assert parsed.model_extra == {"backend": "vector_rag"}

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 def utc_now_iso() -> str:
@@ -92,6 +92,41 @@ class IndexedReferences(BaseModel):
 
     server: str | None = None
     references: list[IndexedReference] = Field(default_factory=list)
+
+
+class IngestDocumentItem(BaseModel):
+    """Wire schema for a single document sent to a knowledgebase `ingest_tool`."""
+
+    source: str
+    filename: str | None = None
+    content_base64: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    kind: str | None = None
+    force: bool = False
+
+
+class IngestRequest(BaseModel):
+    """Wire payload sent by Phase 0 Pre-Flight to a knowledgebase `ingest_tool`."""
+
+    documents: list[IngestDocumentItem] = Field(default_factory=list)
+
+
+class IngestResultItem(BaseModel):
+    """Wire schema for a single document result returned by `ingest_tool`."""
+
+    model_config = ConfigDict(extra="allow")
+
+    doc_id: str | None = None
+    status: str = "unknown"
+    error: str | None = None
+
+
+class IngestResponse(BaseModel):
+    """Wire response parsed from a knowledgebase `ingest_tool` call."""
+
+    model_config = ConfigDict(extra="allow")
+
+    results: list[IngestResultItem] = Field(default_factory=list)
 
 
 def load_analysis_input(path: Path) -> AnalysisInput:
