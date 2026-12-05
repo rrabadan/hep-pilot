@@ -1,6 +1,6 @@
 # Autonomous HEP Analysis Framework (`hep-agent-framework`)
 
-A harness-agnostic, deterministic control-plane framework for executing end-to-end High Energy Physics (HEP) analyses. Instead of relying on rigid, pre-filled analysis templates, agents dynamically synthesize methodology from indexed literature (`knowledgebase` MCPs such as `treeref` / PageIndex) and legacy reference codebases (`code_archaeology` MCPs such as GitHub / GitLab MCP), while a deterministic Python state machine manages the analysis DAG, verification gates, regression routing, and git provenance.
+A harness-agnostic, deterministic control-plane framework for executing end-to-end High Energy Physics (HEP) analyses. Instead of relying on rigid, pre-filled analysis templates, agents dynamically synthesize methodology from an external `knowledgebase` MCP service (PageIndex, standard RAG, GraphRAG, or any custom literature database, with optional Phase 0 ingestion of references from `ANALYSIS_INPUT.yaml`) and legacy reference codebases (`code_archaeology` MCPs such as GitHub / GitLab MCP), while a deterministic Python state machine manages the analysis DAG, verification gates, regression routing, and git provenance.
 
 ## Core Principles
 
@@ -18,8 +18,10 @@ hep-dag-agent/
 ├── pyproject.toml                    # Package metadata (`hep-orchestrator` CLI entrypoint)
 ├── config/
 │   ├── harnesses.yaml                # Role -> adapter/model/cost + optional MCP overrides
-│   ├── mcp_servers.json              # External independent MCP servers (treeref, github/gitlab, compute)
+│   ├── mcp_servers.json              # External independent MCP servers (knowledgebase, github/gitlab, compute)
 │   └── thresholds.yaml               # Tier-1 confidence thresholds & retry/cost guardrails
+├── docs/
+│   └── knowledgebase_contract.md     # Formal plugin contract for knowledgebase MCP servers
 ├── orchestrator/
 │   ├── cli.py                        # `hep-orchestrator` CLI (`run`, `status`, `validate`)
 │   ├── state_machine.py              # Phase 0 fan-out/fan-in, DAG loop, regression routing, git provenance
@@ -85,6 +87,44 @@ uv run hep-orchestrator run --goal "..." --mode gated --workspace /tmp/hep-run \
 
 ## Configuration
 
+### Per-Analysis Input Manifest (`ANALYSIS_INPUT.yaml`)
+
+Keep infrastructure settings (`config/`) separate from per-analysis scientific inputs by passing a YAML manifest via `--input <path>` (`--goal` becomes optional, or overrides the manifest's `goal` if both are passed). See [`examples/z_mumu_benchmark/analysis_input.yaml`](examples/z_mumu_benchmark/analysis_input.yaml) for a working example:
+
+```yaml
+analysis_name: cms_z_mumu_run3
+goal: "Measure inclusive Z -> mu+ mu- fiducial cross section at 13.6 TeV"
+
+references:
+  core:
+    - source: "./papers/CMS-AN-2023-001.pdf"   # local/shared PDF, inspire:<id>, arxiv:<id>, https://..., or doc_id
+      doc_id: "CMS-AN-2023-001.pdf"            # optional alias if pre-indexed
+      kind: "internal_note"                    # optional metadata passed to ingest_tool
+      tags: ["z_mumu", "baseline"]             # tier ("core" / "broad") is added automatically
+      notes: "Baseline muon cuts, mass window, and systematic model"
+  broad:
+    - source: "inspire:2643451"
+      tags: ["pdg"]
+      notes: "PDG Z pole mass and width"
+
+reference_repos:
+  - url: "https://gitlab.cern.ch/cms-analysis/smp/z-mumu-run3"
+    provider: gitlab                           # github | gitlab | local
+    ref: "v2.1.0"                              # branch, tag, or commit SHA
+    focus: ["selection/", "scale_factors/"]
+    notes: "Reference muon ID/ISO scale factors and binning"
+
+datasets:
+  - path: "/eos/cms/.../DoubleMuon.root"
+    tree: "Events"
+    notes: "Target ntuple tree"
+```
+
+During Phase 0 Pre-Flight (`_run_phase0_prepare`), the orchestrator:
+1. Snapshots the manifest to `workspace/ANALYSIS_INPUT.yaml` for git provenance.
+2. If an enabled `knowledgebase` MCP server defines `ingest_tool` (e.g., `ingest_documents`), invokes it once before research fan-out following the formal [`docs/knowledgebase_contract.md`](docs/knowledgebase_contract.md) wire contract—passing local paths directly over `stdio`, auto-encoding local PDFs as `filename` + `content_base64` over `streamable_http`/`sse`, and passing `inspire:`/`arxiv:`/`https://` IDs/URLs directly. If no `ingest_tool` is configured, all references are assumed to exist in the knowledgebase already.
+3. Writes resolved `doc_id`s, statuses, and local SHA-256 hashes to `workspace/INDEXED_REFERENCES.yaml`, and passes both `ANALYSIS_INPUT.yaml` and `INDEXED_REFERENCES.yaml` to `Lead Architect Pass 1` so read-only sub-agents query only verified targets.
+
 ### Harnesses (`config/harnesses.yaml`)
 
 Maps each of the 6 roles (`lead_architect`, `sub_literature_scout`, `sub_code_archaeologist`, `sub_data_profiler`, `implementer`, `adversarial_reviewer`) to an adapter (`claude_code`, `generic_cli`, or `mock`), model, CLI arguments, timeout, and token pricing. Assign `implementer` and `adversarial_reviewer` to different model families to avoid correlated blind spots.
@@ -94,7 +134,7 @@ Per-role MCP overrides (`mcp_categories`, `mcp_servers`, `mcp_max_access`) can a
 ### Independent External MCP Servers (`config/mcp_servers.json`)
 
 Default configuration expects independent external servers:
-- `treeref` (`category: knowledgebase`, `access: read_write`, `stdio` via `uv --directory ../treeref run python -m service.server --transport stdio`): exposes `read_only_tools` to `sub_literature_scout` and `adversarial_reviewer`, while keeping `ingest_tool: "ingest_documents"` orchestrator-only for Phase 0 Pre-Flight ingestion (supports local/shared PDFs, inline base64 uploads over HTTP/SSE, and `inspire:`/`arxiv:`/URLs).
+- `knowledgebase` (`category: knowledgebase`, `access: read_write`, `stdio`): any external literature retrieval MCP service backed by an existing database (PageIndex, standard RAG, GraphRAG, etc.). Exposes `read_only_tools` to `sub_literature_scout` and `adversarial_reviewer`, and optionally exposes `ingest_tool` (orchestrator-only) conforming to [`docs/knowledgebase_contract.md`](docs/knowledgebase_contract.md) so Phase 0 Pre-Flight can index additional references listed in `ANALYSIS_INPUT.yaml`.
 - `github` / `gitlab` (`category: code_archaeology`, `access: read_only`, `enabled: false` by default): harnesses inherit your globally configured GitHub/GitLab MCPs; flip `"enabled": true` for isolated/CI runs.
 - `experiment-compute` (`category: compute`, `access: read_write`, `stdio` via `compute-mcp`, with `read_only_tools` scoped for `sub_data_profiler`)
 
