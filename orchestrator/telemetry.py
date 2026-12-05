@@ -1,0 +1,220 @@
+"""OpenTelemetry GenAI instrumentation and scientific decision/provenance loggers."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from opentelemetry import metrics, trace
+from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import (
+    BatchSpanProcessor,
+    SimpleSpanProcessor,
+    SpanExporter,
+    SpanExportResult,
+)
+
+from orchestrator.schemas import DecisionLogEntry, ProvenanceEntry, append_jsonl
+
+
+class JsonlSpanExporter(SpanExporter):
+    """Lightweight OTel SpanExporter writing spans as JSON lines."""
+
+    def __init__(self, output_path: Path) -> None:
+        self.output_path = output_path
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.output_path.open("a", encoding="utf-8") as fh:
+            for span in spans:
+                ctx = span.get_span_context()
+                record = {
+                    "name": span.name,
+                    "trace_id": format(ctx.trace_id, "032x") if ctx else None,
+                    "span_id": format(ctx.span_id, "016x") if ctx else None,
+                    "parent_span_id": (
+                        format(span.parent.span_id, "016x") if span.parent else None
+                    ),
+                    "start_time_ns": span.start_time,
+                    "end_time_ns": span.end_time,
+                    "status": span.status.status_code.name,
+                    "attributes": dict(span.attributes or {}),
+                }
+                fh.write(json.dumps(record, default=str) + "\n")
+        return SpanExportResult.SUCCESS
+
+    def shutdown(self) -> None:
+        return None
+
+
+class TelemetryManager:
+    """Isolated per-run OpenTelemetry GenAI tracer and meter manager."""
+
+    def __init__(self, workspace_dir: Path, service_name: str = "hep-orchestrator") -> None:
+        self.workspace_dir = workspace_dir
+        self.spans_path = workspace_dir / "telemetry_spans.jsonl"
+
+        resource = Resource.create({"service.name": service_name})
+        self._tracer_provider = TracerProvider(resource=resource)
+        self._tracer_provider.add_span_processor(
+            SimpleSpanProcessor(JsonlSpanExporter(self.spans_path))
+        )
+
+        otlp_endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
+        metric_readers = []
+        if otlp_endpoint:
+            traces_url = f"{otlp_endpoint.rstrip('/')}/v1/traces"
+            metrics_url = f"{otlp_endpoint.rstrip('/')}/v1/metrics"
+            self._tracer_provider.add_span_processor(
+                BatchSpanProcessor(OTLPSpanExporter(endpoint=traces_url))
+            )
+            metric_readers.append(
+                PeriodicExportingMetricReader(OTLPMetricExporter(endpoint=metrics_url))
+            )
+
+        self._meter_provider = MeterProvider(resource=resource, metric_readers=metric_readers)
+        self.tracer: trace.Tracer = self._tracer_provider.get_tracer("hep.orchestrator", "0.1.0")
+        self.meter: metrics.Meter = self._meter_provider.get_meter("hep.orchestrator", "0.1.0")
+
+        self.operation_duration = self.meter.create_histogram(
+            name="gen_ai.client.operation.duration",
+            description="GenAI operation duration in seconds",
+            unit="s",
+        )
+        self.token_usage = self.meter.create_histogram(
+            name="gen_ai.client.token.usage",
+            description="Number of input and output tokens used",
+            unit="{token}",
+        )
+
+    @contextmanager
+    def span_invoke_agent(
+        self,
+        *,
+        agent_role: str,
+        model: str,
+        node_id: str,
+    ) -> Iterator[trace.Span]:
+        """Context manager emitting an OTel GenAI `invoke_agent` span."""
+        span_name = f"invoke_agent {agent_role}"
+        with self.tracer.start_as_current_span(span_name) as span:
+            span.set_attribute("gen_ai.operation.name", "invoke_agent")
+            span.set_attribute("gen_ai.agent.name", agent_role)
+            span.set_attribute("gen_ai.request.model", model)
+            span.set_attribute("hep.node_id", node_id)
+            yield span
+
+    @contextmanager
+    def span_chat(
+        self,
+        *,
+        model: str,
+        node_id: str,
+        operation: str = "chat",
+    ) -> Iterator[trace.Span]:
+        """Context manager emitting an OTel GenAI `chat` span (e.g., Tier-1 gate)."""
+        span_name = f"{operation} {model}"
+        with self.tracer.start_as_current_span(span_name) as span:
+            span.set_attribute("gen_ai.operation.name", operation)
+            span.set_attribute("gen_ai.request.model", model)
+            span.set_attribute("hep.node_id", node_id)
+            yield span
+
+    @contextmanager
+    def span_execute_tool(
+        self,
+        *,
+        server_name: str,
+        tool_name: str,
+        node_id: str = "unknown",
+    ) -> Iterator[trace.Span]:
+        """Context manager emitting an OTel GenAI `execute_tool` span."""
+        span_name = f"execute_tool {tool_name}"
+        with self.tracer.start_as_current_span(span_name) as span:
+            span.set_attribute("gen_ai.operation.name", "execute_tool")
+            span.set_attribute("gen_ai.tool.name", tool_name)
+            span.set_attribute("hep.mcp.server", server_name)
+            span.set_attribute("hep.node_id", node_id)
+            yield span
+
+    def record_usage(
+        self,
+        span: trace.Span,
+        *,
+        model: str,
+        operation: str,
+        input_tokens: int,
+        output_tokens: int,
+        duration_seconds: float,
+        extra_attributes: dict[str, Any] | None = None,
+    ) -> None:
+        """Attach token/duration attributes to a span and emit OTel GenAI metrics."""
+        span.set_attribute("gen_ai.usage.input_tokens", input_tokens)
+        span.set_attribute("gen_ai.usage.output_tokens", output_tokens)
+        if extra_attributes:
+            for k, v in extra_attributes.items():
+                span.set_attribute(k, v)
+
+        base_attrs = {
+            "gen_ai.operation.name": operation,
+            "gen_ai.request.model": model,
+        }
+        self.operation_duration.record(duration_seconds, base_attrs)
+        self.token_usage.record(input_tokens, {**base_attrs, "gen_ai.token.type": "input"})
+        self.token_usage.record(output_tokens, {**base_attrs, "gen_ai.token.type": "output"})
+
+    def shutdown(self) -> None:
+        """Flush and close OTel providers."""
+        self._tracer_provider.shutdown()
+        self._meter_provider.shutdown()
+
+
+class DecisionLogger:
+    """Append-only writer for `workspace/DECISION_LOG.jsonl`."""
+
+    def __init__(self, workspace_dir: Path) -> None:
+        self.path = workspace_dir / "DECISION_LOG.jsonl"
+
+    def log(self, entry: DecisionLogEntry) -> None:
+        append_jsonl(entry, self.path)
+
+
+class ProvenanceLogger:
+    """Append-only writer for `workspace/provenance.jsonl`."""
+
+    def __init__(self, workspace_dir: Path) -> None:
+        self.path = workspace_dir / "provenance.jsonl"
+
+    def log(self, entry: ProvenanceEntry) -> None:
+        append_jsonl(entry, self.path)
+
+
+def sha256_file(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def hash_paths(paths: list[Path], base_dir: Path | None = None) -> dict[str, str]:
+    """Compute relative-keyed SHA-256 hashes for existing files."""
+    hashes: dict[str, str] = {}
+    for p in paths:
+        if p.is_file():
+            key = (
+        str(p.relative_to(base_dir)) if base_dir and p.is_relative_to(base_dir) else str(p)
+    )
+            hashes[key] = sha256_file(p)
+    return hashes
