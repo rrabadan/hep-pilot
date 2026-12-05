@@ -146,7 +146,7 @@ def test_jsonl_append_logs(tmp_path: Path) -> None:
             git_commit="abc123",
             data_hashes={"events.json": "deadbeef"},
             artifact_hashes={"cutflow.json": "cafebabe"},
-            command="hep-orchestrator run",
+            command="hep-pilot run",
             status="approved",
         ),
         plog,

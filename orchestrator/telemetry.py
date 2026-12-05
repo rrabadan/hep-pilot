@@ -60,7 +60,7 @@ class JsonlSpanExporter(SpanExporter):
 class TelemetryManager:
     """Isolated per-run OpenTelemetry GenAI tracer and meter manager."""
 
-    def __init__(self, workspace_dir: Path, service_name: str = "hep-orchestrator") -> None:
+    def __init__(self, workspace_dir: Path, service_name: str = "hep-pilot") -> None:
         self.workspace_dir = workspace_dir
         self.spans_path = workspace_dir / "telemetry_spans.jsonl"
 

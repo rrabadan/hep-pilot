@@ -1,4 +1,4 @@
-# Autonomous HEP Analysis Framework (`hep-agent-framework`)
+# hep-pilot — Autonomous HEP Analysis Framework
 
 A harness-agnostic, deterministic control-plane framework for executing end-to-end High Energy Physics (HEP) analyses. Instead of relying on rigid, pre-filled analysis templates, agents dynamically synthesize methodology from an external `knowledgebase` MCP service (PageIndex, standard RAG, GraphRAG, or any custom literature database, with optional Phase 0 ingestion of references from `ANALYSIS_INPUT.yaml`) and legacy reference codebases (`code_archaeology` MCPs such as GitHub / GitLab MCP), while a deterministic Python state machine manages the analysis DAG, verification gates, regression routing, and git provenance.
 
@@ -13,9 +13,9 @@ A harness-agnostic, deterministic control-plane framework for executing end-to-e
 ## Repository Layout
 
 ```text
-hep-dag-agent/
+hep-pilot/
 ├── AGENTS.md                         # Universal root instructions (CLAUDE.md -> AGENTS.md)
-├── pyproject.toml                    # Package metadata (`hep-orchestrator` CLI entrypoint)
+├── pyproject.toml                    # Package metadata (`hep-pilot` CLI entrypoint)
 ├── config/
 │   ├── harnesses.yaml                # Role -> adapter/model/cost + optional MCP overrides
 │   ├── mcp_servers.json              # External independent MCP servers (knowledgebase, github/gitlab, compute)
@@ -23,7 +23,7 @@ hep-dag-agent/
 ├── docs/
 │   └── knowledgebase_contract.md     # Formal plugin contract for knowledgebase MCP servers
 ├── orchestrator/
-│   ├── cli.py                        # `hep-orchestrator` CLI (`run`, `status`, `validate`)
+│   ├── cli.py                        # `hep-pilot` CLI (`run`, `status`, `validate`)
 │   ├── state_machine.py              # Phase 0 fan-out/fan-in, DAG loop, regression routing, git provenance
 │   ├── harness_adapter.py            # `ClaudeCodeAdapter`, `GenericCLIAdapter`, `MockAdapter`
 │   ├── mcp_client.py                 # Category/access resolver, stdio/HTTP/SSE client, tool discovery
@@ -58,13 +58,13 @@ Requires Python 3.12 or 3.13 and [`uv`](https://docs.astral.sh/uv/).
 uv sync --python 3.13
 
 # 2. Validate configuration files and resolved role->MCP bindings
-uv run hep-orchestrator validate --config-dir config
+uv run hep-pilot validate --config-dir config
 
 # 3. Run the full test suite
 uv run pytest -v
 
 # 4. Run an offline end-to-end smoke test using an input manifest (with intentional defect + regression recovery)
-uv run hep-orchestrator run \
+uv run hep-pilot run \
   --input examples/z_mumu_benchmark/analysis_input.yaml \
   --mode autonomous \
   --adapter mock \
@@ -72,7 +72,7 @@ uv run hep-orchestrator run \
   --workspace /tmp/hep-smoke-run
 
 # 5. Inspect workspace DAG status & regression tickets
-uv run hep-orchestrator status --workspace /tmp/hep-smoke-run
+uv run hep-pilot status --workspace /tmp/hep-smoke-run
 ```
 
 ### Gated Execution & Resuming
@@ -80,8 +80,8 @@ uv run hep-orchestrator status --workspace /tmp/hep-smoke-run
 Use `--mode gated` to pause automatically at nodes marked `human_gate: true` in `DAG_PLAN.yaml`, then resume after approval:
 
 ```bash
-uv run hep-orchestrator run --goal "..." --mode gated --workspace /tmp/hep-run
-uv run hep-orchestrator run --goal "..." --mode gated --workspace /tmp/hep-run \
+uv run hep-pilot run --goal "..." --mode gated --workspace /tmp/hep-run
+uv run hep-pilot run --goal "..." --mode gated --workspace /tmp/hep-run \
   --resume --approve-gate final_plots
 ```
 

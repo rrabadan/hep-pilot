@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "hep-agent-framework"
+name = "hep-pilot"
 version = "0.1.0"
 description = "Harness-Agnostic Autonomous High Energy Physics Analysis Framework"
 readme = "README.md"
@@ -27,7 +27,7 @@ dev = [
 ]
 
 [project.scripts]
-hep-orchestrator = "orchestrator.cli:main"
+hep-pilot = "orchestrator.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["orchestrator"]

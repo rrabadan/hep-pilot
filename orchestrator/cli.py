@@ -1,4 +1,4 @@
-"""CLI entrypoint for `hep-orchestrator`."""
+"""CLI entrypoint for `hep-pilot`."""
 
 from __future__ import annotations
 
@@ -128,7 +128,7 @@ def run_cmd(
         mode=mode.lower(),
         override_adapter=adapter.lower() if adapter else None,
         benchmark_defect=benchmark_defect,
-        command_str=f"hep-orchestrator run --mode {mode.lower()} --workspace {workspace}",
+        command_str=f"hep-pilot run --mode {mode.lower()} --workspace {workspace}",
     )
     plan = engine.run(
         goal=effective_goal,

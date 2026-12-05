@@ -162,9 +162,9 @@ class GitProvenanceManager:
                     "-C",
                     str(self.workspace_dir),
                     "-c",
-                    "user.name=hep-orchestrator",
+                    "user.name=hep-pilot",
                     "-c",
-                    "user.email=hep-orchestrator@local",
+                    "user.email=hep-pilot@local",
                     "commit",
                     "-m",
                     message,
@@ -210,7 +210,7 @@ class OrchestratorEngine:
         decision_gate: DecisionGate | None = None,
         mcp_client: McpToolClient | None = None,
         benchmark_defect: bool = False,
-        command_str: str = "hep-orchestrator run",
+        command_str: str = "hep-pilot run",
     ) -> None:
         self.repo_root = repo_root
         self.workspace_dir = workspace_dir

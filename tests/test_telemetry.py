@@ -47,7 +47,7 @@ def test_otel_genai_spans_and_jsonl_loggers(tmp_path: Path) -> None:
         ProvenanceEntry(
             node_id="n1",
             git_commit="0123456",
-            command="hep-orchestrator run",
+            command="hep-pilot run",
             status="approved",
         )
     )

@@ -239,7 +239,7 @@ wheels = [
 ]
 
 [[package]]
-name = "hep-agent-framework"
+name = "hep-pilot"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

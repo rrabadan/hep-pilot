@@ -1,6 +1,6 @@
 # Knowledgebase MCP Plugin Contract
 
-This document defines the formal plugin interface between `hep-agent-framework` and any external `knowledgebase` MCP server (PageIndex, vector/hybrid RAG, GraphRAG, or a custom literature database).
+This document defines the formal plugin interface between `hep-pilot` and any external `knowledgebase` MCP server (PageIndex, vector/hybrid RAG, GraphRAG, or a custom literature database).
 
 The framework separates **read-only retrieval** (agent-driven via dynamic MCP tool discovery) from **Phase 0 reference ingestion** (deterministic Python-driven via `ingest_tool`).
 
