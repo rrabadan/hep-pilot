@@ -152,6 +152,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=self.config.timeout_seconds,
                     check=False,
                 )

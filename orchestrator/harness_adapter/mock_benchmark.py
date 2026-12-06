@@ -400,6 +400,8 @@ print(f"Selected {{len(selected)}}/{{c_total}} events in [{{M_LOW}}, {{M_HIGH}}]
                 cwd=str(phase_dir),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
             )
             (phase_dir / "smoke_test.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
@@ -469,6 +471,8 @@ print(f"Fit complete: mZ={{fit_results['fitted_mZ_gev']}} GeV, sideband={{len(si
                 cwd=str(phase_dir),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
             )
             (phase_dir / "smoke_test.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
@@ -534,6 +538,8 @@ print("Generated m_mumu_distribution.svg")
                 cwd=str(phase_dir),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
             )
             (phase_dir / "smoke_test.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
