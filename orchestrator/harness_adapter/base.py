@@ -42,6 +42,7 @@ class AgentResult:
     cost_usd: float = 0.0
     duration_seconds: float = 0.0
     raw_output: str = ""
+    raw_stderr: str = ""
     error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 

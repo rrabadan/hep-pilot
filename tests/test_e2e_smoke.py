@@ -27,8 +27,13 @@ def test_e2e_autonomous_benchmark_with_regression_routing(tmp_path: Path) -> Non
         ],
     )
     assert res.exit_code == 0, res.output
-    summary = json.loads(res.output)
+    summary = json.loads(res.stdout)
     assert summary["complete"] is True
+    assert "Phase 0" in res.stderr
+    assert "Tier-1 gate" in res.stderr
+    assert "REGRESSED" in res.stderr
+    assert "Run finished" in res.stderr
+    assert any((ws / "logs").glob("*.log"))
 
     # Phase 0 artifacts
     assert (ws / "RESEARCH_REQUESTS.yaml").is_file()
@@ -109,7 +114,34 @@ def test_e2e_cli_with_input_manifest(tmp_path: Path) -> None:
         ],
     )
     assert res.exit_code == 0, res.output
-    summary = json.loads(res.output)
+    summary = json.loads(res.stdout)
     assert summary["complete"] is True
     assert (ws / "ANALYSIS_INPUT.yaml").is_file()
     assert (ws / "INDEXED_REFERENCES.yaml").is_file()
+    assert "Phase 0 pre-flight:" in res.stderr
+    assert any((ws / "logs").glob("*.log"))
+
+
+def test_e2e_cli_quiet_suppresses_stderr_progress(tmp_path: Path) -> None:
+    ws = tmp_path / "quiet_ws"
+    runner = CliRunner()
+    res = runner.invoke(
+        main,
+        [
+            "run",
+            "--goal",
+            "Measure Z -> mu+ mu- quiet check",
+            "--mode",
+            "autonomous",
+            "--adapter",
+            "mock",
+            "--quiet",
+            "--workspace",
+            str(ws),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert res.stderr == ""
+    summary = json.loads(res.stdout)
+    assert summary["complete"] is True
+    assert any((ws / "logs").glob("*.log"))

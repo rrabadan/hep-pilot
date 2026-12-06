@@ -618,3 +618,131 @@ def test_cross_phase_context_handoffs(tmp_path: Path) -> None:
     assert (ws / "phases" / "step_a" / "a_out.json") in b_rev_rel
     assert "Tier-1 confidence: 0.72" in str(captured["step_b_rev_prompt"])
     assert captured["step_b_rev_meta"]["tier1_confidence"] == pytest.approx(0.72)
+
+
+def test_transcripts_and_live_progress_logging(tmp_path: Path) -> None:
+    from orchestrator.schemas import save_dag_plan
+
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    progress_lines: list[str] = []
+    impl_calls = {"n": 0}
+
+    def arch_handler(role_prompt, ctx, skills, mcps):
+        if ctx.pass_name == "pass1":
+            (ws / "RESEARCH_REQUESTS.yaml").write_text(
+                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n",
+                encoding="utf-8",
+            )
+            return AgentResult(success=True, summary="p1", input_tokens=50, output_tokens=20)
+        (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+        save_dag_plan(
+            DagPlan(
+                analysis_name="progress_test",
+                goal=ctx.goal,
+                nodes=[
+                    DagNode(
+                        id="fit_step",
+                        name="Fit Step",
+                        description="run fit",
+                        deliverables=["out.json"],
+                    )
+                ],
+            ),
+            ws / "DAG_PLAN.yaml",
+        )
+        return AgentResult(success=True, summary="p2", input_tokens=60, output_tokens=30)
+
+    def dp_handler(role_prompt, ctx, skills, mcps):
+        (ws / "DATA_PROFILE.md").write_text("# Data\n", encoding="utf-8")
+        return AgentResult(success=True, summary="dp", input_tokens=40, output_tokens=10)
+
+    def custom_impl(role_prompt, ctx, skills, mcps):
+        impl_calls["n"] += 1
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        if impl_calls["n"] == 1:
+            return AgentResult(
+                success=False,
+                summary="crashed on first try",
+                raw_output="partial impl stdout",
+                raw_stderr="RuntimeError: bad cut",
+                error="bad cut stderr",
+                input_tokens=80,
+                output_tokens=15,
+                cost_usd=0.001,
+            )
+        (pdir / "out.json").write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(
+            success=True,
+            summary="fit ok",
+            citations=["core1 §1"],
+            raw_output="final stdout",
+            raw_stderr="",
+            input_tokens=90,
+            output_tokens=25,
+            cost_usd=0.002,
+            metadata={"tier1_confidence_override": 0.72},
+        )
+
+    def custom_rev(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            "# Review\n\n- **Verdict**: APPROVED\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="approved", input_tokens=70, output_tokens=20)
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        progress_callback=progress_lines.append,
+        mock_handlers={
+            "lead_architect": arch_handler,
+            "sub_data_profiler": dp_handler,
+            "implementer": custom_impl,
+            "adversarial_reviewer": custom_rev,
+        },
+    )
+    plan = engine.run(goal="Test progress and transcripts")
+    assert plan.is_complete()
+
+    log_files = sorted((ws / "logs").glob("*.log"))
+    # Phase 0: pass1 + data_profiler + pass2 (3), DAG: impl fail + impl ok + rev (3) = 6
+    assert len(log_files) == 6
+    log_texts = [p.read_text(encoding="utf-8") for p in log_files]
+    failed_logs = [t for t in log_texts if "success: false" in t]
+    assert len(failed_logs) == 1
+    assert "RuntimeError: bad cut" in failed_logs[0]
+    assert "partial impl stdout" in failed_logs[0]
+    assert any("success: true" in t and "final stdout" in t for t in log_texts)
+
+    span_entries = [
+        json.loads(line) for line in (ws / "telemetry_spans.jsonl").read_text().splitlines()
+    ]
+    invoke_spans = [
+        s for s in span_entries if s["attributes"].get("gen_ai.operation.name") == "invoke_agent"
+    ]
+    assert len(invoke_spans) == 6
+    for sp in invoke_spans:
+        rel_transcript = sp["attributes"].get("hep.agent.transcript")
+        assert rel_transcript
+        assert (ws / rel_transcript).is_file()
+
+    joined = "\n".join(progress_lines)
+    assert all(line.startswith("[") and "Z]" in line[:12] for line in progress_lines)
+    assert "Phase 0: starting" in joined
+    assert "Phase 0 fan-out:" in joined
+    assert "Phase 0 complete:" in joined
+    assert "[fit_step] -> implementer" in joined
+    assert "FAILED" in joined
+    assert "[log: logs/" in joined
+    assert "[fit_step] retry 1/" in joined
+    assert "[fit_step] Tier-1 gate:" in joined
+    assert "[fit_step] APPROVED" in joined
+    assert "Run finished: complete=True" in joined

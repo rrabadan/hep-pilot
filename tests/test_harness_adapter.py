@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -576,3 +577,77 @@ def test_build_agent_prompt_includes_and_omits_retry_feedback(tmp_path: Path) ->
     prompt_retry = build_agent_prompt(ctx_retry, [], {})
     assert "## Previous Attempt Feedback (Fix Before Finishing)" in prompt_retry
     assert "fix mass window bounds per REVIEW_event_selection.md" in prompt_retry
+
+
+def test_adapters_capture_stderr_exit_code_and_timeout(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    ctx = WorkspaceContext(
+        goal="Goal",
+        workspace_dir=tmp_path,
+        repo_root=tmp_path,
+        role_name="implementer",
+        node_id="event_selection",
+    )
+
+    claude = ClaudeCodeAdapter(
+        RoleHarnessConfig(adapter="claude_code", command="claude", timeout_seconds=12)
+    )
+    generic = GenericCLIAdapter(
+        RoleHarnessConfig(
+            adapter="generic_cli",
+            command="gemini",
+            args_template=["-p", "{prompt}", "--output-format", "json"],
+            output_format="json",
+            timeout_seconds=12,
+        )
+    )
+
+    # 1. Zero returncode preserves stderr + metadata["returncode"]
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda cmd, **kwargs: MagicMock(
+            returncode=0,
+            stdout=json.dumps({"result": "OK", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+            stderr="warning: deprecation notice\n",
+        ),
+    )
+    for adapter in (claude, generic):
+        res_ok = adapter.run_agent("Role", ctx, [], {})
+        assert res_ok.success is True
+        assert res_ok.raw_stderr == "warning: deprecation notice\n"
+        assert res_ok.metadata["returncode"] == 0
+
+    # 2. Non-zero returncode preserves both raw_output and raw_stderr
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda cmd, **kwargs: MagicMock(
+            returncode=2,
+            stdout="partial json stdout",
+            stderr="fatal: tool crashed\n",
+        ),
+    )
+    for adapter in (claude, generic):
+        res_fail = adapter.run_agent("Role", ctx, [], {})
+        assert res_fail.success is False
+        assert res_fail.raw_output == "partial json stdout"
+        assert res_fail.raw_stderr == "fatal: tool crashed\n"
+        assert res_fail.error == "fatal: tool crashed"
+        assert res_fail.metadata["returncode"] == 2
+
+    # 3. TimeoutExpired decodes bytes stdout/stderr cleanly
+    def raise_timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd=cmd,
+            timeout=12,
+            output=b"partial stdout bytes",
+            stderr=b"timeout stderr bytes",
+        )
+
+    monkeypatch.setattr("subprocess.run", raise_timeout)
+    for adapter in (claude, generic):
+        res_to = adapter.run_agent("Role", ctx, [], {})
+        assert res_to.success is False
+        assert res_to.error == "TimeoutExpired"
+        assert res_to.raw_output == "partial stdout bytes"
+        assert res_to.raw_stderr == "timeout stderr bytes"
+        assert res_to.metadata["timed_out"] is True

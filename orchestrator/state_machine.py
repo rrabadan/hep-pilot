@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,6 +54,7 @@ from orchestrator.telemetry import (
     DecisionLogger,
     ProvenanceLogger,
     TelemetryManager,
+    TranscriptLogger,
     hash_paths,
     sha256_file,
 )
@@ -212,6 +214,7 @@ class OrchestratorEngine:
         mcp_client: McpToolClient | None = None,
         benchmark_defect: bool = False,
         command_str: str = "hep-pilot run",
+        progress_callback: Callable[[str], None] | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.workspace_dir = workspace_dir
@@ -231,13 +234,42 @@ class OrchestratorEngine:
         self.provenance = GitProvenanceManager(
             self.workspace_dir, ProvenanceLogger(self.workspace_dir)
         )
+        self.transcript_logger = TranscriptLogger(self.workspace_dir)
         self.decision_gate = decision_gate or DecisionGate(
             thresholds_config.tier1, telemetry=self.telemetry
         )
 
+        self.progress_callback = progress_callback
+        self._progress_lock = threading.Lock()
         self.total_cost_usd: float = 0.0
         self._cost_lock = threading.Lock()
         self._data_paths: list[Path] = []
+
+    def _total_cost_snapshot(self) -> float:
+        with self._cost_lock:
+            return self.total_cost_usd
+
+    def _emit_progress(self, message: str) -> None:
+        if self.progress_callback is None:
+            return
+        stamp = datetime.now(UTC).strftime("%H:%M:%SZ")
+        line = f"[{stamp}] {message}"
+        with self._progress_lock:
+            self.progress_callback(line)
+
+    @staticmethod
+    def _truncate_inline(text: str, limit: int = 160) -> str:
+        first = ""
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if stripped:
+                first = " ".join(stripped.split())
+                break
+        if not first:
+            return ""
+        if len(first) <= limit:
+            return first
+        return first[: limit - 3] + "..."
 
     def _load_role_prompt(self, role_name: str) -> str:
         role_path = self.repo_root / "roles" / f"{role_name}.md"
@@ -267,17 +299,59 @@ class OrchestratorEngine:
 
     def _invoke_role(self, role_name: str, ctx: WorkspaceContext) -> AgentResult:
         adapter = self._adapter_for(role_name)
+        adapter_name = self.override_adapter or adapter.config.adapter
         role_prompt = self._load_role_prompt(role_name)
         skills = self._allowed_skills_for(role_name)
         mcps = self._mcp_for(role_name)
         model = adapter.config.model
+
+        self._emit_progress(f"[{ctx.node_id}] -> {role_name} ({adapter_name}/{model}) started")
 
         with self.telemetry.span_invoke_agent(
             agent_role=role_name,
             model=model,
             node_id=ctx.node_id,
         ) as span:
-            res = adapter.run_agent(role_prompt, ctx, skills, mcps)
+            try:
+                res = adapter.run_agent(role_prompt, ctx, skills, mcps)
+            except Exception as exc:
+                log_path = self.transcript_logger.write_turn(
+                    node_id=ctx.node_id,
+                    role_name=role_name,
+                    adapter_name=adapter_name,
+                    model=model,
+                    success=False,
+                    summary=f"Unhandled {exc.__class__.__name__}: {exc}",
+                    error=f"{exc.__class__.__name__}: {exc}",
+                    metadata={"exception_type": exc.__class__.__name__},
+                )
+                rel_log = str(log_path.relative_to(self.workspace_dir))
+                detail = self._truncate_inline(str(exc))
+                self._emit_progress(
+                    f"[{ctx.node_id}] <- {role_name} ERROR "
+                    f"({exc.__class__.__name__}: {detail}) [log: {rel_log}]"
+                )
+                raise
+
+            log_path = self.transcript_logger.write_turn(
+                node_id=ctx.node_id,
+                role_name=role_name,
+                adapter_name=adapter_name,
+                model=model,
+                success=res.success,
+                summary=res.summary,
+                raw_output=res.raw_output,
+                raw_stderr=res.raw_stderr,
+                error=res.error,
+                input_tokens=res.input_tokens,
+                output_tokens=res.output_tokens,
+                cost_usd=res.cost_usd,
+                duration_seconds=res.duration_seconds,
+                metadata=res.metadata,
+            )
+            rel_log = str(log_path.relative_to(self.workspace_dir))
+            res.metadata.setdefault("transcript_path", rel_log)
+
             self.telemetry.record_usage(
                 span,
                 model=model,
@@ -288,11 +362,24 @@ class OrchestratorEngine:
                 extra_attributes={
                     "hep.agent.success": res.success,
                     "hep.agent.cost_usd": res.cost_usd,
+                    "hep.agent.transcript": rel_log,
                 },
             )
 
         with self._cost_lock:
             self.total_cost_usd += res.cost_usd
+            running_total = self.total_cost_usd
+
+        status_str = "ok" if res.success else "FAILED"
+        done_msg = (
+            f"[{ctx.node_id}] <- {role_name} {status_str} "
+            f"({res.duration_seconds:.1f}s, in={res.input_tokens}, out={res.output_tokens}, "
+            f"turn=${res.cost_usd:.4f}, total=${running_total:.4f})"
+        )
+        if not res.success:
+            detail = self._truncate_inline(res.error or res.summary)
+            done_msg += f" | {detail} [log: {rel_log}]"
+        self._emit_progress(done_msg)
         return res
 
     @staticmethod
@@ -349,16 +436,31 @@ class OrchestratorEngine:
 
         try:
             if not (resume and dag_path.exists() and spec_path.exists()):
+                self._emit_progress(
+                    f"Phase 0: starting (mode={self.mode}, workspace={self.workspace_dir})"
+                )
                 self._run_phase0(goal, analysis_input=analysis_input)
+                plan = load_dag_plan(dag_path)
+            else:
+                plan = load_dag_plan(dag_path)
+                approved_count = sum(1 for n in plan.nodes if n.status == NodeStatus.APPROVED)
+                self._emit_progress(
+                    f"Resuming DAG '{plan.analysis_name}' "
+                    f"({approved_count}/{len(plan.nodes)} nodes approved)"
+                )
 
-            plan = load_dag_plan(dag_path)
             if resume and approved_gate_set:
                 for node in plan.nodes:
                     if node.id in approved_gate_set and node.status == NodeStatus.HALTED_HUMAN_GATE:
                         node.status = NodeStatus.PENDING
                 save_dag_plan(plan, dag_path)
 
-            return self._run_dag_loop(plan, dag_path, approved_gate_set)
+            final_plan = self._run_dag_loop(plan, dag_path, approved_gate_set)
+            self._emit_progress(
+                f"Run finished: complete={final_plan.is_complete()}, "
+                f"total_cost=${self._total_cost_snapshot():.4f}"
+            )
+            return final_plan
         finally:
             self.telemetry.shutdown()
 
@@ -396,6 +498,9 @@ class OrchestratorEngine:
         if not tagged_refs:
             return written
 
+        self._emit_progress(
+            f"Phase 0 pre-flight: preparing {len(tagged_refs)} reference(s)..."
+        )
         ingestor = self._find_knowledgebase_ingestor()
         should_call_mcp = ingestor is not None and (
             self.mcp_client is not None or self.override_adapter != "mock"
@@ -511,6 +616,10 @@ class OrchestratorEngine:
                 citations=[e.doc_id for e in idx_entries],
             )
         )
+        self._emit_progress(
+            f"Phase 0 pre-flight: indexed {len(idx_entries)} reference(s)"
+            + (f" via {server_name}" if server_name else " (pre-indexed)")
+        )
         return written
 
     def _run_phase0(self, goal: str, *, analysis_input: AnalysisInput | None = None) -> None:
@@ -615,6 +724,9 @@ class OrchestratorEngine:
         )
 
         max_workers = max(1, self.thresholds_config.guardrails.max_parallel_subagents)
+        self._emit_progress(
+            f"Phase 0 fan-out: launching {len(tasks)} sub-agent(s) (max_parallel={max_workers})"
+        )
         brief_files: list[Path] = []
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = {
@@ -695,6 +807,7 @@ class OrchestratorEngine:
             command=self.command_str,
             status="approved",
         )
+        self._emit_progress("Phase 0 complete: committed METHODOLOGY_SPEC.md and DAG_PLAN.yaml")
 
     def _run_dag_loop(
         self,
@@ -730,6 +843,10 @@ class OrchestratorEngine:
                         tier2_verdict="halted_human_gate",
                     )
                 )
+                self._emit_progress(
+                    f"[{node.id}] halted at human_gate "
+                    f"(resume with --resume --approve-gate {node.id})"
+                )
                 return plan
 
             self._execute_single_node(
@@ -758,6 +875,8 @@ class OrchestratorEngine:
 
         node.status = NodeStatus.RUNNING
         save_dag_plan(plan, dag_path)
+        attempt = f" (attempt {node.retries + 1})" if node.retries > 0 else ""
+        self._emit_progress(f"[{node.id}] starting node '{node.name}'{attempt}")
 
         open_tickets = [
             t
@@ -819,6 +938,10 @@ class OrchestratorEngine:
             mode=self.mode,
         )
         node.last_confidence = t1_eval.confidence
+        self._emit_progress(
+            f"[{node.id}] Tier-1 gate: confidence={t1_eval.confidence:.2f} -> "
+            f"{t1_eval.decision.value} ({self._truncate_inline(t1_eval.rationale, 120)})"
+        )
 
         if t1_eval.decision == GateDecision.AUTO_APPROVE:
             self._approve_node(
@@ -847,6 +970,10 @@ class OrchestratorEngine:
                         tier1_confidence=t1_eval.confidence,
                         tier2_verdict="halted_human_gate",
                     )
+                )
+                self._emit_progress(
+                    f"[{node.id}] halted at human_gate after Tier-1 gate "
+                    f"(confidence={t1_eval.confidence:.2f})"
                 )
                 return
 
@@ -1003,6 +1130,10 @@ class OrchestratorEngine:
             command=self.command_str,
             status="approved",
         )
+        self._emit_progress(
+            f"[{node.id}] APPROVED ({tier2_verdict}, confidence={confidence:.2f}, "
+            f"total=${self._total_cost_snapshot():.4f})"
+        )
 
     def _handle_retry(
         self,
@@ -1030,6 +1161,10 @@ class OrchestratorEngine:
                     tier2_verdict="failed_max_retries",
                 )
             )
+            self._emit_progress(
+                f"[{node.id}] FAILED (exceeded max_retries_per_node={max_retries}): "
+                f"{self._truncate_inline(reason)}"
+            )
             raise RuntimeError(
                 f"Guardrail exceeded: node '{node.id}' exceeded "
                 f"max_retries_per_node ({max_retries}). Last error: {reason}"
@@ -1046,6 +1181,10 @@ class OrchestratorEngine:
                 tier1_confidence=confidence,
                 tier2_verdict=f"retry_{node.retries}",
             )
+        )
+        self._emit_progress(
+            f"[{node.id}] retry {node.retries}/{max_retries} scheduled: "
+            f"{self._truncate_inline(reason)}"
         )
 
     def _handle_regression(
@@ -1120,3 +1259,8 @@ class OrchestratorEngine:
         for nid in affected_ids:
             plan.get_node(nid).status = NodeStatus.PENDING
         save_dag_plan(plan, dag_path)
+        self._emit_progress(
+            f"[{source_node.id}] REGRESSED -> {target_node.id} "
+            f"({primary.ticket_id}; invalidated {len(affected_ids)} node(s): "
+            f"{', '.join(affected_ids)})"
+        )

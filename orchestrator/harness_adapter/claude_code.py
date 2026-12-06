@@ -15,7 +15,10 @@ from orchestrator.harness_adapter.base import (
     WorkspaceContext,
     build_agent_prompt,
 )
-from orchestrator.harness_adapter.output_parsers import _parse_claude_json_output
+from orchestrator.harness_adapter.output_parsers import (
+    _coerce_subprocess_text,
+    _parse_claude_json_output,
+)
 from orchestrator.mcp_client import write_scoped_mcp_json
 from orchestrator.schemas import McpServerConfig
 
@@ -152,22 +155,32 @@ class ClaudeCodeAdapter(HarnessAdapter):
                     timeout=self.config.timeout_seconds,
                     check=False,
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 return AgentResult(
                     success=False,
                     summary=f"Claude Code CLI timed out after {self.config.timeout_seconds}s.",
                     duration_seconds=time.monotonic() - start,
+                    raw_output=_coerce_subprocess_text(exc.stdout),
+                    raw_stderr=_coerce_subprocess_text(exc.stderr),
                     error="TimeoutExpired",
+                    metadata={"timed_out": True},
                 )
 
         duration = time.monotonic() - start
+        stdout_text = _coerce_subprocess_text(proc.stdout)
+        stderr_text = _coerce_subprocess_text(proc.stderr)
         if proc.returncode != 0:
             return AgentResult(
                 success=False,
                 summary=f"Claude Code exited with code {proc.returncode}",
                 duration_seconds=duration,
-                raw_output=proc.stdout,
-                error=proc.stderr.strip() or f"Exit code {proc.returncode}",
+                raw_output=stdout_text,
+                raw_stderr=stderr_text,
+                error=stderr_text.strip() or f"Exit code {proc.returncode}",
+                metadata={"returncode": proc.returncode},
             )
 
-        return _parse_claude_json_output(proc.stdout, duration, self.estimate_cost)
+        res = _parse_claude_json_output(stdout_text, duration, self.estimate_cost)
+        res.raw_stderr = stderr_text
+        res.metadata.setdefault("returncode", proc.returncode)
+        return res

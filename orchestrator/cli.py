@@ -89,6 +89,12 @@ def main() -> None:
     is_flag=True,
     help="In mock mode, inject an upstream mass-window defect to test regression routing.",
 )
+@click.option(
+    "-q",
+    "--quiet",
+    is_flag=True,
+    help="Suppress live progress logging on stderr.",
+)
 def run_cmd(
     goal: str | None,
     input_path: Path | None,
@@ -101,6 +107,7 @@ def run_cmd(
     resume: bool,
     approve_gates: tuple[str, ...],
     benchmark_defect: bool,
+    quiet: bool,
 ) -> None:
     """Run Phase 0 research and the deterministic DAG execution loop."""
     analysis_input = load_analysis_input(input_path) if input_path is not None else None
@@ -129,6 +136,7 @@ def run_cmd(
         override_adapter=adapter.lower() if adapter else None,
         benchmark_defect=benchmark_defect,
         command_str=f"hep-pilot run --mode {mode.lower()} --workspace {workspace}",
+        progress_callback=(None if quiet else lambda line: click.echo(line, err=True)),
     )
     plan = engine.run(
         goal=effective_goal,

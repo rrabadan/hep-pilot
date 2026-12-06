@@ -9,6 +9,15 @@ from typing import Any
 from orchestrator.harness_adapter.base import AgentResult
 
 
+def _coerce_subprocess_text(value: str | bytes | None) -> str:
+    """Safely convert subprocess stdout/stderr (str, bytes, or None) to str."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
 def _parse_claude_json_output(
     stdout: str,
     duration: float,

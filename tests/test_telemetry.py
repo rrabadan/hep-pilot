@@ -1,8 +1,14 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from orchestrator.schemas import DecisionLogEntry, ProvenanceEntry
-from orchestrator.telemetry import DecisionLogger, ProvenanceLogger, TelemetryManager
+from orchestrator.telemetry import (
+    DecisionLogger,
+    ProvenanceLogger,
+    TelemetryManager,
+    TranscriptLogger,
+)
 
 
 def test_otel_genai_spans_and_jsonl_loggers(tmp_path: Path) -> None:
@@ -53,3 +59,54 @@ def test_otel_genai_spans_and_jsonl_loggers(tmp_path: Path) -> None:
     )
     assert (tmp_path / "DECISION_LOG.jsonl").exists()
     assert (tmp_path / "provenance.jsonl").exists()
+
+
+def test_transcript_logger_writes_structured_unique_logs(tmp_path: Path) -> None:
+    logger = TranscriptLogger(tmp_path)
+
+    single = logger.write_turn(
+        node_id="phase 0/sub task",
+        role_name="sub_literature_scout",
+        adapter_name="claude_code",
+        model="claude-sonnet-4",
+        success=False,
+        summary="Failed with timeout",
+        raw_output="partial stdout\nline 2",
+        raw_stderr="stderr diagnostics",
+        error="TimeoutExpired",
+        input_tokens=120,
+        output_tokens=30,
+        cost_usd=0.0042,
+        duration_seconds=2.5,
+        metadata={"timed_out": True},
+    )
+    assert single.parent == tmp_path / "logs"
+    assert single.is_file()
+    assert " " not in single.name
+    assert "/" not in single.name
+    content = single.read_text(encoding="utf-8")
+    assert "=== HEP-PILOT AGENT TRANSCRIPT ===" in content
+    assert "node_id: phase 0/sub task" in content
+    assert "role: sub_literature_scout" in content
+    assert "success: false" in content
+    assert "error: TimeoutExpired" in content
+    assert '"timed_out": true' in content
+    assert "--- SUMMARY ---\nFailed with timeout" in content
+    assert "--- STDOUT ---\npartial stdout\nline 2" in content
+    assert "--- STDERR ---\nstderr diagnostics" in content
+
+    def _write_idx(i: int) -> Path:
+        return logger.write_turn(
+            node_id=f"n_{i}",
+            role_name="implementer",
+            adapter_name="mock",
+            model="mock-model",
+            success=True,
+            summary=f"turn {i}",
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        paths = list(pool.map(_write_idx, range(8)))
+
+    assert len(set(paths)) == 8
+    assert all(p.is_file() for p in paths)
