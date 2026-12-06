@@ -1,0 +1,173 @@
+"""Claude Code CLI harness adapter (`claude -p ... --output-format json`)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from orchestrator.harness_adapter.base import (
+    AgentResult,
+    HarnessAdapter,
+    WorkspaceContext,
+    build_agent_prompt,
+)
+from orchestrator.harness_adapter.output_parsers import _parse_claude_json_output
+from orchestrator.mcp_client import write_scoped_mcp_json
+from orchestrator.schemas import McpServerConfig
+
+
+def _has_flag(args: list[str], *flags: str) -> bool:
+    """Return True if any flag in `flags` appears in `args` (exact or `--flag=...`)."""
+    return any(a == flag or a.startswith(f"{flag}=") for a in args for flag in flags)
+
+
+def _build_claude_allowed_tools(
+    explicit_tools: list[str],
+    mcp_config: dict[str, McpServerConfig] | None,
+) -> list[str]:
+    """Combine explicit `--allowedTools` entries with MCP server tool patterns."""
+    tools: list[str] = []
+    seen: set[str] = set()
+
+    def _add(item: str) -> None:
+        if item and item not in seen:
+            seen.add(item)
+            tools.append(item)
+
+    for tool in explicit_tools:
+        _add(tool)
+    if mcp_config:
+        for server_name in sorted(mcp_config.keys()):
+            srv = mcp_config[server_name]
+            if srv.allowed_tools:
+                for tool in srv.allowed_tools:
+                    _add(f"mcp__{server_name}__{tool}")
+            else:
+                _add(f"mcp__{server_name}__*")
+    return tools
+
+
+class ClaudeCodeAdapter(HarnessAdapter):
+    """Adapter for Claude Code CLI (`claude -p ... --output-format json`)."""
+
+    def build_command(
+        self,
+        *,
+        prompt: str,
+        role_prompt: str,
+        mcp_json_path: Path | None,
+        mcp_config: dict[str, McpServerConfig] | None = None,
+        add_dirs: list[Path] | None = None,
+    ) -> list[str]:
+        cmd = [
+            self.config.command or "claude",
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--append-system-prompt",
+            role_prompt,
+        ]
+        if self.config.model and self.config.model != "default":
+            cmd.extend(["--model", self.config.model])
+        if self.config.permission_mode and not _has_flag(
+            self.config.args_template, "--permission-mode"
+        ):
+            cmd.extend(["--permission-mode", self.config.permission_mode])
+        if add_dirs and not _has_flag(self.config.args_template, "--add-dir"):
+            for directory in add_dirs:
+                cmd.extend(["--add-dir", str(directory)])
+        if mcp_json_path is not None:
+            cmd.extend(["--mcp-config", str(mcp_json_path)])
+        if self.config.strict_mcp_config and not _has_flag(
+            self.config.args_template, "--strict-mcp-config"
+        ):
+            cmd.append("--strict-mcp-config")
+        allowed_tools = _build_claude_allowed_tools(self.config.allowed_tools, mcp_config)
+        if allowed_tools and not _has_flag(
+            self.config.args_template, "--allowedTools", "--allowed-tools"
+        ):
+            cmd.extend(["--allowedTools", ",".join(allowed_tools)])
+        if not self.config.allow_internal_subagents and not _has_flag(
+            self.config.args_template, "--disallowedTools", "--disallowed-tools"
+        ):
+            cmd.extend(["--disallowedTools", "Agent,Task"])
+        if self.config.args_template:
+            cmd.extend(self.config.args_template)
+        return cmd
+
+    def run_agent(
+        self,
+        role_prompt: str,
+        workspace_context: WorkspaceContext,
+        allowed_skills: list[Path],
+        mcp_config: dict[str, McpServerConfig],
+    ) -> AgentResult:
+        start = time.monotonic()
+        binary = self.config.command or "claude"
+        if shutil.which(binary) is None:
+            return AgentResult(
+                success=False,
+                summary=f"Claude Code CLI binary '{binary}' not found on PATH.",
+                duration_seconds=time.monotonic() - start,
+                error=f"Missing CLI executable: {binary}",
+            )
+
+        prompt = build_agent_prompt(
+            workspace_context,
+            allowed_skills,
+            mcp_config,
+            allow_internal_subagents=self.config.allow_internal_subagents,
+        )
+        env = os.environ.copy()
+        env.update(self.config.env)
+        env["HEP_ALLOW_INTERNAL_SUBAGENTS"] = "1" if self.config.allow_internal_subagents else "0"
+
+        repo_resolved = workspace_context.repo_root.resolve()
+        ws_resolved = workspace_context.workspace_dir.resolve()
+        add_dirs = [repo_resolved] if repo_resolved != ws_resolved else []
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mcp_json_path: Path | None = None
+            if mcp_config:
+                mcp_json_path = write_scoped_mcp_json(mcp_config, Path(tmpdir) / "mcp.json")
+            cmd = self.build_command(
+                prompt=prompt,
+                role_prompt=role_prompt,
+                mcp_json_path=mcp_json_path,
+                mcp_config=mcp_config,
+                add_dirs=add_dirs,
+            )
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(workspace_context.workspace_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.config.timeout_seconds,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return AgentResult(
+                    success=False,
+                    summary=f"Claude Code CLI timed out after {self.config.timeout_seconds}s.",
+                    duration_seconds=time.monotonic() - start,
+                    error="TimeoutExpired",
+                )
+
+        duration = time.monotonic() - start
+        if proc.returncode != 0:
+            return AgentResult(
+                success=False,
+                summary=f"Claude Code exited with code {proc.returncode}",
+                duration_seconds=duration,
+                raw_output=proc.stdout,
+                error=proc.stderr.strip() or f"Exit code {proc.returncode}",
+            )
+
+        return _parse_claude_json_output(proc.stdout, duration, self.estimate_cost)

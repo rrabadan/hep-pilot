@@ -1,0 +1,203 @@
+"""Phase 0 schemas (`ANALYSIS_INPUT.yaml`, `INDEXED_REFERENCES.yaml`, `RESEARCH_REQUESTS.yaml`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+# ---------------------------------------------------------------------------
+# Per-Analysis Input Manifest (`ANALYSIS_INPUT.yaml`) & Indexed Refs
+# ---------------------------------------------------------------------------
+
+
+class ReferenceDocument(BaseModel):
+    """Single reference paper or internal note in `ANALYSIS_INPUT.yaml`."""
+
+    source: str
+    doc_id: str | None = None
+    kind: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    notes: str = ""
+    force: bool = False
+
+
+class ReferenceSpec(BaseModel):
+    """Pinned core vs. broad literature references for an analysis."""
+
+    core: list[ReferenceDocument] = Field(default_factory=list)
+    broad: list[ReferenceDocument] = Field(default_factory=list)
+
+
+class ReferenceRepo(BaseModel):
+    """External reference repository (GitHub/GitLab/local) to inspect."""
+
+    url: str
+    provider: Literal["github", "gitlab", "local"] = "github"
+    ref: str = "main"
+    focus: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class DatasetInput(BaseModel):
+    """Target dataset/ntuple specification."""
+
+    path: str
+    tree: str = "Events"
+    notes: str = ""
+
+
+class AnalysisInput(BaseModel):
+    """Per-analysis input manifest (`ANALYSIS_INPUT.yaml`)."""
+
+    analysis_name: str = "hep_analysis"
+    goal: str
+    references: ReferenceSpec = Field(default_factory=ReferenceSpec)
+    reference_repos: list[ReferenceRepo] = Field(default_factory=list)
+    datasets: list[DatasetInput] = Field(default_factory=list)
+
+
+class IndexedReference(BaseModel):
+    """Resolved knowledgebase reference recorded by Phase 0 Pre-Flight."""
+
+    source: str
+    tier: Literal["core", "broad"]
+    doc_id: str
+    status: str
+    sha256: str | None = None
+    notes: str = ""
+    error: str | None = None
+
+
+class IndexedReferences(BaseModel):
+    """Manifest of resolved/ingested references (`INDEXED_REFERENCES.yaml`)."""
+
+    server: str | None = None
+    references: list[IndexedReference] = Field(default_factory=list)
+
+
+class IngestDocumentItem(BaseModel):
+    """Wire schema for a single document sent to a knowledgebase `ingest_tool`."""
+
+    source: str
+    filename: str | None = None
+    content_base64: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    kind: str | None = None
+    force: bool = False
+
+
+class IngestRequest(BaseModel):
+    """Wire payload sent by Phase 0 Pre-Flight to a knowledgebase `ingest_tool`."""
+
+    documents: list[IngestDocumentItem] = Field(default_factory=list)
+
+
+class IngestResultItem(BaseModel):
+    """Wire schema for a single document result returned by `ingest_tool`."""
+
+    model_config = ConfigDict(extra="allow")
+
+    doc_id: str | None = None
+    status: str = "unknown"
+    error: str | None = None
+
+
+class IngestResponse(BaseModel):
+    """Wire response parsed from a knowledgebase `ingest_tool` call."""
+
+    model_config = ConfigDict(extra="allow")
+
+    results: list[IngestResultItem] = Field(default_factory=list)
+
+
+def load_analysis_input(path: Path) -> AnalysisInput:
+    """Load and validate an `ANALYSIS_INPUT.yaml` manifest."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return AnalysisInput.model_validate(raw)
+
+
+def save_analysis_input(manifest: AnalysisInput, path: Path) -> None:
+    """Serialize `ANALYSIS_INPUT.yaml`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(manifest.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )
+
+
+def load_indexed_references(path: Path) -> IndexedReferences:
+    """Load `INDEXED_REFERENCES.yaml`."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return IndexedReferences.model_validate(raw)
+
+
+def save_indexed_references(refs: IndexedReferences, path: Path) -> None:
+    """Serialize `INDEXED_REFERENCES.yaml`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(refs.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 0: RESEARCH_REQUESTS.yaml
+# ---------------------------------------------------------------------------
+
+
+class LiteratureQuery(BaseModel):
+    """Single query dispatched to a Literature Scout sub-agent."""
+
+    id: str = Field(..., pattern=r"^[a-zA-Z0-9_-]+$")
+    topic: str
+    query: str
+    pinned_refs: list[str] = Field(default_factory=list)
+    required_outputs: list[str] = Field(default_factory=list)
+
+
+class CodeArchaeologyQuery(BaseModel):
+    """Single query dispatched to a Code-Archaeologist sub-agent."""
+
+    id: str = Field(..., pattern=r"^[a-zA-Z0-9_-]+$")
+    feature: str
+    query: str
+    target_hints: list[str] = Field(default_factory=list)
+    repo_url: str | None = None
+    provider: str | None = None
+    ref: str | None = None
+    focus: list[str] = Field(default_factory=list)
+
+
+class DataProfileRequest(BaseModel):
+    """Data profiling request dispatched to the Data Profiler sub-agent."""
+
+    data_paths: list[str] = Field(default_factory=list)
+    expected_trees: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class ResearchRequests(BaseModel):
+    """Lead Architect Pass 1 output schema (`RESEARCH_REQUESTS.yaml`)."""
+
+    goal: str
+    literature_queries: list[LiteratureQuery] = Field(default_factory=list)
+    code_archaeology_queries: list[CodeArchaeologyQuery] = Field(default_factory=list)
+    data_profile_request: DataProfileRequest = Field(default_factory=DataProfileRequest)
+
+
+def load_research_requests(path: Path) -> ResearchRequests:
+    """Load and validate RESEARCH_REQUESTS.yaml."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return ResearchRequests.model_validate(raw)
+
+
+def save_research_requests(req: ResearchRequests, path: Path) -> None:
+    """Serialize RESEARCH_REQUESTS.yaml."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(req.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )

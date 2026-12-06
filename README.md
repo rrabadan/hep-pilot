@@ -25,11 +25,11 @@ hep-pilot/
 ├── orchestrator/
 │   ├── cli.py                        # `hep-pilot` CLI (`run`, `status`, `validate`)
 │   ├── state_machine.py              # Phase 0 fan-out/fan-in, DAG loop, regression routing, git provenance
-│   ├── harness_adapter.py            # `ClaudeCodeAdapter`, `GenericCLIAdapter`, `MockAdapter`
+│   ├── harness_adapter/              # Harness adapters (`claude_code`, `generic_cli`, `mock_benchmark`, parsers)
 │   ├── mcp_client.py                 # Category/access resolver, stdio/HTTP/SSE client, tool discovery
 │   ├── decision_gate.py              # Tier-1 `DecisionGate` (`HeuristicDecisionEvaluator`, `GeminiDecisionEvaluator`)
 │   ├── telemetry.py                  # OpenTelemetry GenAI spans/metrics + JSONL loggers
-│   └── schemas.py                    # Pydantic v2 models & YAML/Markdown/JSONL serializers
+│   └── schemas/                      # Pydantic v2 models (`config`, `phase0`, `dag`, `artifacts`)
 ├── roles/                            # Harness-neutral system prompts per role
 │   ├── lead_architect.md
 │   ├── sub_literature_scout.md

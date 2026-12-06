@@ -1,0 +1,184 @@
+"""Artifact schemas and parsers/serializers for tickets, decisions, and provenance logs."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(UTC).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# REGRESSION_TICKETS.md
+# ---------------------------------------------------------------------------
+
+
+class RegressionTicket(BaseModel):
+    """Cross-phase defect ticket recorded in REGRESSION_TICKETS.md."""
+
+    ticket_id: str
+    status: Literal["open", "resolved"] = "open"
+    source_node: str
+    target_node: str
+    severity: Literal["critical", "high", "medium", "low"] = "high"
+    created_at: str = Field(default_factory=utc_now_iso)
+    summary: str
+    evidence: str = ""
+    requested_fix: str = ""
+
+
+_TICKET_HEADER_RE = re.compile(r"^##\s+Ticket\s+([A-Za-z0-9_.-]+)\s*$")
+_FIELD_RE = re.compile(r"^-\s*\*\*([a-zA-Z_]+)\*\*:\s*(.*)$")
+
+
+def parse_regression_tickets(path: Path) -> list[RegressionTicket]:
+    """Parse structured markdown blocks from REGRESSION_TICKETS.md."""
+    if not path.exists():
+        return []
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    blocks: list[tuple[str, list[str]]] = []
+    current_id: str | None = None
+    current_lines: list[str] = []
+
+    for line in lines:
+        match = _TICKET_HEADER_RE.match(line.strip())
+        if match:
+            if current_id is not None:
+                blocks.append((current_id, current_lines))
+            current_id = match.group(1)
+            current_lines = []
+        elif current_id is not None:
+            current_lines.append(line)
+
+    if current_id is not None:
+        blocks.append((current_id, current_lines))
+
+    tickets: list[RegressionTicket] = []
+    for ticket_id, body_lines in blocks:
+        fields: dict[str, str] = {"ticket_id": ticket_id}
+        last_key: str | None = None
+        for line in body_lines:
+            fmatch = _FIELD_RE.match(line.strip())
+            if fmatch:
+                key = fmatch.group(1).strip().lower()
+                val = fmatch.group(2).strip()
+                fields[key] = val
+                last_key = key
+            elif last_key and line.strip():
+                fields[last_key] = f"{fields[last_key]}\n{line.strip()}".strip()
+
+        if "source_node" in fields and "target_node" in fields and "summary" in fields:
+            status_val = fields.get("status", "open").lower()
+            if status_val not in ("open", "resolved"):
+                status_val = "open"
+            sev_val = fields.get("severity", "high").lower()
+            if sev_val not in ("critical", "high", "medium", "low"):
+                sev_val = "high"
+            tickets.append(
+                RegressionTicket(
+                    ticket_id=ticket_id,
+                    status=status_val,  # type: ignore[arg-type]
+                    source_node=fields["source_node"],
+                    target_node=fields["target_node"],
+                    severity=sev_val,  # type: ignore[arg-type]
+                    created_at=fields.get("created_at", utc_now_iso()),
+                    summary=fields["summary"],
+                    evidence=fields.get("evidence", ""),
+                    requested_fix=fields.get("requested_fix", ""),
+                )
+            )
+    return tickets
+
+
+def format_regression_tickets(tickets: list[RegressionTicket]) -> str:
+    """Render tickets to REGRESSION_TICKETS.md Markdown format."""
+    lines = ["# Regression Tickets", ""]
+    for t in tickets:
+        lines.extend(
+            [
+                f"## Ticket {t.ticket_id}",
+                f"- **status**: {t.status}",
+                f"- **source_node**: {t.source_node}",
+                f"- **target_node**: {t.target_node}",
+                f"- **severity**: {t.severity}",
+                f"- **created_at**: {t.created_at}",
+                f"- **summary**: {t.summary}",
+                f"- **evidence**: {t.evidence}",
+                f"- **requested_fix**: {t.requested_fix}",
+                "",
+            ]
+        )
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def save_regression_tickets(tickets: list[RegressionTicket], path: Path) -> None:
+    """Write all tickets atomically to REGRESSION_TICKETS.md."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(format_regression_tickets(tickets), encoding="utf-8")
+
+
+def append_regression_ticket(ticket: RegressionTicket, path: Path) -> None:
+    """Append or update a ticket in REGRESSION_TICKETS.md."""
+    tickets = parse_regression_tickets(path)
+    tickets = [t for t in tickets if t.ticket_id != ticket.ticket_id]
+    tickets.append(ticket)
+    save_regression_tickets(tickets, path)
+
+
+def mark_tickets_resolved(target_node: str, path: Path) -> list[str]:
+    """Mark all open tickets targeting `target_node` as resolved. Returns resolved IDs."""
+    tickets = parse_regression_tickets(path)
+    resolved_ids: list[str] = []
+    for t in tickets:
+        if t.target_node == target_node and t.status == "open":
+            t.status = "resolved"
+            resolved_ids.append(t.ticket_id)
+    if resolved_ids:
+        save_regression_tickets(tickets, path)
+    return resolved_ids
+
+
+# ---------------------------------------------------------------------------
+# Observability Logs: DECISION_LOG.jsonl & provenance.jsonl
+# ---------------------------------------------------------------------------
+
+
+class DecisionLogEntry(BaseModel):
+    """Scientific decision ledger entry matching Layer 5 spec."""
+
+    timestamp: str = Field(default_factory=utc_now_iso)
+    node_id: str
+    agent_role: str
+    proposal: str
+    alternatives_rejected: list[str] = Field(default_factory=list)
+    citations: list[str] = Field(default_factory=list)
+    tier1_confidence: float | None = None
+    tier2_verdict: str | None = None
+
+
+class ProvenanceEntry(BaseModel):
+    """Append-only artifact lineage entry."""
+
+    timestamp: str = Field(default_factory=utc_now_iso)
+    node_id: str
+    git_commit: str
+    data_hashes: dict[str, str] = Field(default_factory=dict)
+    artifact_hashes: dict[str, str] = Field(default_factory=dict)
+    command: str
+    status: str
+
+
+def append_jsonl(entry: BaseModel, path: Path) -> None:
+    """Append a Pydantic model as a single JSON line."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry.model_dump(mode="json"), sort_keys=False) + "\n")
