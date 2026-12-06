@@ -135,6 +135,18 @@ class GitProvenanceManager:
                 text=True,
                 check=True,
             )
+        # Keep raw agent transcripts (may echo secrets) out of provenance commits.
+        exclude = self.workspace_dir / ".git" / "info" / "exclude"
+        try:
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            if "logs/" not in existing.splitlines():
+                with exclude.open("a", encoding="utf-8") as fh:
+                    if existing and not existing.endswith("\n"):
+                        fh.write("\n")
+                    fh.write("logs/\n")
+        except OSError:
+            pass
 
     def commit_phase(
         self,
@@ -255,7 +267,11 @@ class OrchestratorEngine:
         stamp = datetime.now(UTC).strftime("%H:%M:%SZ")
         line = f"[{stamp}] {message}"
         with self._progress_lock:
-            self.progress_callback(line)
+            try:
+                self.progress_callback(line)
+            except Exception:
+                # Progress output is optional (e.g. BrokenPipeError on closed stderr).
+                self.progress_callback = None
 
     @staticmethod
     def _truncate_inline(text: str, limit: int = 160) -> str:
@@ -297,6 +313,14 @@ class OrchestratorEngine:
             benchmark_defect=self.benchmark_defect,
         )
 
+    def _write_transcript(self, **kwargs: Any) -> str:
+        """Write a turn transcript; never let logging failures break or mask a turn."""
+        try:
+            log_path = self.transcript_logger.write_turn(**kwargs)
+            return str(log_path.relative_to(self.workspace_dir))
+        except Exception as exc:
+            return f"<transcript unavailable: {exc.__class__.__name__}>"
+
     def _invoke_role(self, role_name: str, ctx: WorkspaceContext) -> AgentResult:
         adapter = self._adapter_for(role_name)
         adapter_name = self.override_adapter or adapter.config.adapter
@@ -315,7 +339,7 @@ class OrchestratorEngine:
             try:
                 res = adapter.run_agent(role_prompt, ctx, skills, mcps)
             except Exception as exc:
-                log_path = self.transcript_logger.write_turn(
+                rel_log = self._write_transcript(
                     node_id=ctx.node_id,
                     role_name=role_name,
                     adapter_name=adapter_name,
@@ -325,7 +349,6 @@ class OrchestratorEngine:
                     error=f"{exc.__class__.__name__}: {exc}",
                     metadata={"exception_type": exc.__class__.__name__},
                 )
-                rel_log = str(log_path.relative_to(self.workspace_dir))
                 detail = self._truncate_inline(str(exc))
                 self._emit_progress(
                     f"[{ctx.node_id}] <- {role_name} ERROR "
@@ -333,7 +356,7 @@ class OrchestratorEngine:
                 )
                 raise
 
-            log_path = self.transcript_logger.write_turn(
+            rel_log = self._write_transcript(
                 node_id=ctx.node_id,
                 role_name=role_name,
                 adapter_name=adapter_name,
@@ -349,7 +372,6 @@ class OrchestratorEngine:
                 duration_seconds=res.duration_seconds,
                 metadata=res.metadata,
             )
-            rel_log = str(log_path.relative_to(self.workspace_dir))
             res.metadata.setdefault("transcript_path", rel_log)
 
             self.telemetry.record_usage(
