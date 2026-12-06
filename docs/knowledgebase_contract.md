@@ -254,5 +254,5 @@ The framework does **not** hardcode retrieval tool names or signatures—researc
 ## 7. Implementation References
 
 - Wire schemas: [`orchestrator/schemas/phase0.py`](../orchestrator/schemas/phase0.py) (`IngestDocumentItem`, `IngestRequest`, `IngestResultItem`, `IngestResponse`, `IndexedReference`, `IndexedReferences`)
-- Phase 0 Pre-Flight caller: [`orchestrator/state_machine.py`](../orchestrator/state_machine.py) (`OrchestratorEngine._run_phase0_prepare`)
+- Phase 0 Pre-Flight caller: [`orchestrator/state_machine/phase0.py`](../orchestrator/state_machine/phase0.py) (`Phase0Mixin._run_phase0_prepare`)
 - Minimal reference template: [`examples/reference_mcp_servers/pageindex_server.py`](../examples/reference_mcp_servers/pageindex_server.py)

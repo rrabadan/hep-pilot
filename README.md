@@ -5,7 +5,7 @@ A harness-agnostic, deterministic control-plane framework for executing end-to-e
 ## Core Principles
 
 - **Harness-Agnostic by Default:** Agent instructions, roles, and skills follow open standards (`AGENTS.md`, `SKILL.md`, and MCP), with `CLAUDE.md` symlinked to `AGENTS.md`. Any role can be routed to a different CLI/model family (`ClaudeCodeAdapter`, `GenericCLIAdapter`, or `MockAdapter`) via `config/harnesses.yaml`.
-- **Deterministic Control Plane:** `orchestrator/state_machine.py` owns DAG execution, dependency resolution, retries, cost/regression guardrails, downstream invalidation, and per-phase git commits—never an LLM.
+- **Deterministic Control Plane:** `orchestrator/state_machine/` owns DAG execution, dependency resolution, retries, cost/regression guardrails, downstream invalidation, and per-phase git commits—never an LLM.
 - **Stateless, Scoped Sub-Agents:** Phase 0 fans out literature synthesis, repo reverse-engineering, and data profiling in parallel to ephemeral sub-agents that return concise markdown briefs in `workspace/research_briefs/` and `workspace/DATA_PROFILE.md`.
 - **Independent External MCP Ecosystem:** MCP servers are independent external projects registered in `config/mcp_servers.json` by `category` (`knowledgebase`, `code_archaeology`, `compute`, `custom`) and `access` (`read_only`, `read_write`), with dynamic tool discovery (`list_tools`).
 - **Two-Tier Verification & Observability:** Every phase passes through a calibrated Tier-1 `DecisionGate` (`heuristic` or `gemini`), escalating uncertain nodes (`0.50 <= confidence < 0.90`) to an independent Tier-2 `adversarial_reviewer` that can emit cross-phase `REGRESSION_TICKETS.md`.
@@ -24,7 +24,7 @@ hep-pilot/
 │   └── knowledgebase_contract.md     # Formal plugin contract for knowledgebase MCP servers
 ├── orchestrator/
 │   ├── cli.py                        # `hep-pilot` CLI (`run`, `status`, `validate`)
-│   ├── state_machine.py              # Phase 0 fan-out/fan-in, DAG loop, regression routing, git provenance
+│   ├── state_machine/                # Phase 0 fan-out/fan-in, DAG loop, regression routing, git provenance
 │   ├── harness_adapter/              # Harness adapters (`claude_code`, `generic_cli`, `mock_benchmark`, parsers)
 │   ├── mcp_client.py                 # Category/access resolver, stdio/HTTP/SSE client, tool discovery
 │   ├── decision_gate.py              # Tier-1 `DecisionGate` (`HeuristicDecisionEvaluator`, `GeminiDecisionEvaluator`)
@@ -161,9 +161,9 @@ For offline demos without external installations, use `--mcp-config examples/z_m
   - `>= 0.90`: Auto-approve and advance DAG.
   - `0.50 .. 0.90`: Escalate to Tier-2 `adversarial_reviewer`.
   - `< 0.50`: Automatic retry (`autonomous`) or halt at human gate (`gated`).
-- **Regression Invalidation:** When `adversarial_reviewer` opens a ticket targeting an upstream node, `orchestrator/state_machine.py` moves the target node and all transitive downstream `phases/<node>` directories into `.invalidated/<timestamp>_<ticket_id>/`, resets them to `pending`, and passes the open ticket to the target node's next `WorkspaceContext`.
+- **Regression Invalidation:** When `adversarial_reviewer` opens a ticket targeting an upstream node, `orchestrator/state_machine/` moves the target node and all transitive downstream `phases/<node>` directories into `.invalidated/<timestamp>_<ticket_id>/`, resets them to `pending`, and passes the open ticket to the target node's next `WorkspaceContext`.
 - **Observability:** Emits OpenTelemetry GenAI spans (`invoke_agent`, `chat`, `execute_tool`) and metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`) to `workspace/telemetry_spans.jsonl` (and OTLP HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set), alongside append-only `DECISION_LOG.jsonl`, `provenance.jsonl`, and per-phase git commits inside the workspace.
 
 ## Planned TODOs
 
-- **Async Batch / Grid Job Handoff (`JOB_HANDLE.yaml` / `awaiting_job`):** Add deterministic polling of long-running Slurm/HTCondor/PanDA/CRAB jobs in `orchestrator/state_machine.py` via `McpToolClient` so `implementer` can hand off production jobs without keeping an LLM session open.
+- **Async Batch / Grid Job Handoff (`JOB_HANDLE.yaml` / `awaiting_job`):** Add deterministic polling of long-running Slurm/HTCondor/PanDA/CRAB jobs in `orchestrator/state_machine/` via `McpToolClient` so `implementer` can hand off production jobs without keeping an LLM session open.
