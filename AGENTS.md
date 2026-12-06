@@ -17,6 +17,7 @@ This repository implements a harness-agnostic autonomous High Energy Physics (HE
    - `sub_data_profiler`: Uses `compute` MCP servers restricted to `read_only` access to inspect ntuples & compute environment; writes `DATA_PROFILE.md`.
    - `implementer`: Owns **both** coding (writing analysis code/configs under `workspace/phases/<node>/`) and bounded execution (smoke tests and short/interactive physics runs via `compute` MCP servers with `read_write` access) + `hep-stat-validation` skill; physics execution MUST go through `compute` MCP rather than ad-hoc local shells. Outputs code, smoke-test logs, outputs, and plots into `workspace/phases/<node>/`.
    - `adversarial_reviewer`: Uses `knowledgebase` and `code_archaeology` MCP servers (read-only) + `plot-inspection` skill; writes `workspace/phases/<node>/REVIEW_<node>.md` and appends structured tickets to `workspace/REGRESSION_TICKETS.md` when upstream defects are detected. Prefer a different model family from `implementer`.
+   - **Internal subagent policy:** `lead_architect` and all `sub_*` roles run with `allow_internal_subagents: false` (Phase 0 fan-out and multi-role orchestration stay strictly inside `orchestrator/state_machine.py`). Only `implementer` and `adversarial_reviewer` default to `allow_internal_subagents: true` inside their single assigned DAG node, with rolled-up token/cost accounting via `output_format` (`json`/`jsonl`).
 
 ## 2. Workspace Artifact Contracts
 

@@ -1,5 +1,7 @@
 # Role-to-harness mappings.
-# Each role may optionally override default MCP bindings from orchestrator/state_machine.py:
+# Optional per-role fields:
+#   allow_internal_subagents: false (default) | true  # block harness subagents on orchestrator/scout roles
+#   output_format: "text" | "json" | "jsonl"          # parse rolled-up token/cost usage for generic_cli
 #   mcp_categories: ["knowledgebase", "code_archaeology", "compute", "custom"]
 #   mcp_servers: ["knowledgebase", "github", "gitlab", ...]   # explicit server names in mcp_servers.json
 #   mcp_max_access: "read_only" | "read_write"
@@ -10,6 +12,7 @@ roles:
     model: claude-sonnet-4-20250514
     command: claude
     args_template: []
+    allow_internal_subagents: false
     timeout_seconds: 300
     input_cost_per_1m: 3.0
     output_cost_per_1m: 15.0
@@ -19,6 +22,7 @@ roles:
     model: claude-haiku-4-5-20251001
     command: claude
     args_template: []
+    allow_internal_subagents: false
     timeout_seconds: 180
     input_cost_per_1m: 0.8
     output_cost_per_1m: 4.0
@@ -28,6 +32,7 @@ roles:
     model: claude-haiku-4-5-20251001
     command: claude
     args_template: []
+    allow_internal_subagents: false
     timeout_seconds: 180
     input_cost_per_1m: 0.8
     output_cost_per_1m: 4.0
@@ -37,6 +42,7 @@ roles:
     model: claude-haiku-4-5-20251001
     command: claude
     args_template: []
+    allow_internal_subagents: false
     timeout_seconds: 180
     input_cost_per_1m: 0.8
     output_cost_per_1m: 4.0
@@ -46,6 +52,7 @@ roles:
     model: claude-sonnet-4-20250514
     command: claude
     args_template: []
+    allow_internal_subagents: true
     timeout_seconds: 600
     input_cost_per_1m: 3.0
     output_cost_per_1m: 15.0
@@ -55,8 +62,10 @@ roles:
     adapter: generic_cli
     model: gemini-2.5-pro
     command: gemini
-    args_template: ["-p", "{prompt}"]
+    args_template: ["-p", "{prompt}", "--output-format", "json"]
     prompt_mode: arg
+    output_format: json
+    allow_internal_subagents: true
     timeout_seconds: 300
     input_cost_per_1m: 1.25
     output_cost_per_1m: 10.0

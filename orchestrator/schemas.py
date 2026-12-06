@@ -548,6 +548,8 @@ class RoleHarnessConfig(BaseModel):
     command: str = "claude"
     args_template: list[str] = Field(default_factory=list)
     prompt_mode: Literal["arg", "stdin", "file"] = "arg"
+    output_format: Literal["text", "json", "jsonl"] = "text"
+    allow_internal_subagents: bool = False
     timeout_seconds: int = 300
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0

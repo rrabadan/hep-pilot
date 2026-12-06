@@ -129,7 +129,9 @@ During Phase 0 Pre-Flight (`_run_phase0_prepare`), the orchestrator:
 
 Maps each of the 6 roles (`lead_architect`, `sub_literature_scout`, `sub_code_archaeologist`, `sub_data_profiler`, `implementer`, `adversarial_reviewer`) to an adapter (`claude_code`, `generic_cli`, or `mock`), model, CLI arguments, timeout, and token pricing. Assign `implementer` and `adversarial_reviewer` to different model families to avoid correlated blind spots.
 
-Per-role MCP overrides (`mcp_categories`, `mcp_servers`, `mcp_max_access`) can also be set in `config/harnesses.yaml`.
+- **Internal subagent policy (`allow_internal_subagents`):** Defaults to `false` on `lead_architect` and all `sub_*` roles (keeping Phase 0 fan-out strictly inside `hep-pilot`, enforced via `--disallowedTools Agent,Task` on Claude Code, `HEP_ALLOW_INTERNAL_SUBAGENTS=0`, and prompt constraints) and `true` on `implementer` and `adversarial_reviewer`.
+- **Structured usage/cost parsing (`output_format`):** Set `output_format: text | json | jsonl` for `generic_cli` harnesses (e.g., `json` for `gemini -p ... --output-format json`) so rolled-up token and cost usage—including any internal subagent turns—is parsed into OTel metrics and `max_total_cost_usd` guardrails instead of relying on character-length estimates.
+- **Per-role MCP overrides:** `mcp_categories`, `mcp_servers`, and `mcp_max_access` can also be set per role in `config/harnesses.yaml`.
 
 ### Independent External MCP Servers (`config/mcp_servers.json`)
 

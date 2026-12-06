@@ -224,6 +224,10 @@ def validate_cmd(config_dir: Path, workspace: Path | None) -> None:
         role_name: sorted(resolve_mcps_for_role(role_name, mcp_cfg, role_cfg).keys())
         for role_name, role_cfg in sorted(harnesses_cfg.roles.items())
     }
+    role_internal_subagents = {
+        role_name: role_cfg.allow_internal_subagents
+        for role_name, role_cfg in sorted(harnesses_cfg.roles.items())
+    }
     result: dict[str, object] = {
         "configs_valid": True,
         "roles": sorted(harnesses_cfg.roles.keys()),
@@ -238,6 +242,7 @@ def validate_cmd(config_dir: Path, workspace: Path | None) -> None:
             for name, srv in sorted(mcp_cfg.mcpServers.items())
         },
         "role_mcp_bindings": role_mcp_bindings,
+        "role_internal_subagents": role_internal_subagents,
         "tier1_thresholds": {
             "auto_approve": thresholds_cfg.tier1.auto_approve_threshold,
             "escalate": thresholds_cfg.tier1.escalate_threshold,
