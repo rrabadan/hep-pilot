@@ -301,9 +301,12 @@ def fingerprint_file(
     path: Path, *, max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES
 ) -> str:
     """Return SHA-256 for small files or fast `stat` fingerprint above `max_full_hash_bytes`."""
-    st = path.stat()
-    if st.st_size <= max_full_hash_bytes:
-        return sha256_file(path)
+    try:
+        st = path.stat()
+        if st.st_size <= max_full_hash_bytes:
+            return sha256_file(path)
+    except OSError:
+        return "unreadable"
     return f"stat:size={st.st_size}:mtime_ns={st.st_mtime_ns}"
 
 

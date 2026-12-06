@@ -140,8 +140,8 @@ DEFAULT_WORKSPACE_GITIGNORE = "\n".join(
         "*.lhe",
         "",
         "# Orchestrator transient/runtime state",
-        ".invalidated/",
-        "logs/",
+        "/.invalidated/",
+        "/logs/",
         ".gemini/settings.json",
         "",
         "# Python caches",
@@ -190,11 +190,11 @@ class GitProvenanceManager:
         try:
             exclude.parent.mkdir(parents=True, exist_ok=True)
             existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-            if "logs/" not in existing.splitlines():
+            if "/logs/" not in existing.splitlines():
                 with exclude.open("a", encoding="utf-8") as fh:
                     if existing and not existing.endswith("\n"):
                         fh.write("\n")
-                    fh.write("logs/\n")
+                    fh.write("/logs/\n")
         except OSError:
             pass
 
@@ -247,7 +247,13 @@ class GitProvenanceManager:
         commit_sha = head.stdout.strip() if head.returncode == 0 else "uncommitted"
 
         resolved_data = list(data_paths or [])
-        cache_key = tuple(str(p) for p in resolved_data)
+        # Cheap stat-only signature (no content reads) so changed/created data is re-hashed.
+        cache_key = tuple(
+            f"{k}={v}"
+            for k, v in sorted(
+                hash_paths(resolved_data, max_full_hash_bytes=0, record_missing=True).items()
+            )
+        )
         if self._cached_data_key != cache_key:
             self._cached_data_hashes = hash_paths(
                 resolved_data,
