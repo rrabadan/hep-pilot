@@ -13,6 +13,7 @@ from orchestrator.schemas.artifacts import (
     format_regression_tickets,
     mark_tickets_resolved,
     parse_regression_tickets,
+    parse_review_verdict,
     save_regression_tickets,
     utc_now_iso,
 )
@@ -108,6 +109,7 @@ __all__ = [
     "load_thresholds_config",
     "mark_tickets_resolved",
     "parse_regression_tickets",
+    "parse_review_verdict",
     "save_analysis_input",
     "save_dag_plan",
     "save_indexed_references",

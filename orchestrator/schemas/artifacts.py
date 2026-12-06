@@ -147,6 +147,23 @@ def mark_tickets_resolved(target_node: str, path: Path) -> list[str]:
     return resolved_ids
 
 
+_REVIEW_VERDICT_RE = re.compile(
+    r"^\s*(?:[-*#]+\s*)?(?:\*\*verdict:\*\*|\*\*verdict\*\*\s*:|\*\*verdict\s*:|verdict\s*:)"
+    r"\s*(?:\*\*)?`?(approved|rejected|regressed|retry|failed)`?\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def parse_review_verdict(path: Path) -> str | None:
+    """Parse lowercase Tier-2 verdict (`approved|rejected|regressed|retry|failed`) from review."""
+    if not path.exists():
+        return None
+    text = path.read_text(encoding="utf-8")
+    matches = list(_REVIEW_VERDICT_RE.finditer(text))
+    # Last match wins: the final conclusion supersedes quoted/template/draft lines.
+    return matches[-1].group(1).lower() if matches else None
+
+
 # ---------------------------------------------------------------------------
 # Observability Logs: DECISION_LOG.jsonl & provenance.jsonl
 # ---------------------------------------------------------------------------

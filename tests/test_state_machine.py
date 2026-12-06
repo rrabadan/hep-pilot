@@ -326,3 +326,295 @@ def test_phase0_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Pa
     http_doc0 = fake_http.calls[0][2]["documents"][0]
     assert http_doc0["filename"] == "CMS-AN-TEST.pdf"
     assert base64.b64decode(http_doc0["content_base64"]) == pdf_bytes
+
+
+def _write_single_node_phase0(
+    ws: Path, *, nodes: list[DagNode], analysis_name: str = "test_analysis"
+):
+    from orchestrator.schemas import save_dag_plan
+
+    def arch_handler(role_prompt, ctx, skills, mcps):
+        if ctx.pass_name == "pass1":
+            (ws / "RESEARCH_REQUESTS.yaml").write_text(
+                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n",
+                encoding="utf-8",
+            )
+            return AgentResult(success=True, summary="p1")
+        (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+        save_dag_plan(
+            DagPlan(analysis_name=analysis_name, goal=ctx.goal, nodes=nodes),
+            ws / "DAG_PLAN.yaml",
+        )
+        return AgentResult(success=True, summary="p2")
+
+    def dp_handler(role_prompt, ctx, skills, mcps):
+        (ws / "DATA_PROFILE.md").write_text("# Data\n", encoding="utf-8")
+        return AgentResult(success=True, summary="dp")
+
+    return arch_handler, dp_handler
+
+
+def test_tier2_rejected_verdict_from_review_file_triggers_retry_and_passes_feedback(
+    tmp_path: Path,
+) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    arch_handler, dp_handler = _write_single_node_phase0(
+        ws,
+        nodes=[
+            DagNode(
+                id="event_selection",
+                name="Selection",
+                description="select",
+                deliverables=["out.txt"],
+            )
+        ],
+    )
+
+    impl_calls: list[dict[str, object]] = []
+    rev_attempts = 0
+
+    def custom_impl(role_prompt, ctx, skills, mcps):
+        impl_calls.append(
+            {
+                "retry_feedback": ctx.retry_feedback,
+                "relevant_files": list(ctx.relevant_files),
+            }
+        )
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "out.txt").write_text("result", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(
+            success=True,
+            summary=f"impl attempt {len(impl_calls)}",
+            citations=["core §2"],
+            metadata={"tier1_confidence_override": 0.70},
+        )
+
+    def custom_rev(role_prompt, ctx, skills, mcps):
+        nonlocal rev_attempts
+        rev_attempts += 1
+        pdir = ws / "phases" / ctx.node_id
+        review_path = pdir / f"REVIEW_{ctx.node_id}.md"
+        if rev_attempts == 1:
+            review_path.write_text(
+                "# Review\n\n- **Verdict**: REJECTED\n- Finding: Bad cut threshold\n",
+                encoding="utf-8",
+            )
+            return AgentResult(success=True, summary="Rejected bad cut", metadata={})
+        review_path.write_text(
+            "# Review\n\n- **Verdict**: APPROVED\n- Checks: OK\n",
+            encoding="utf-8",
+        )
+        return AgentResult(success=True, summary="Approved", metadata={})
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(
+            tier1=Tier1Config(),
+            guardrails=GuardrailsConfig(max_retries_per_node=2),
+        ),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={
+            "lead_architect": arch_handler,
+            "sub_data_profiler": dp_handler,
+            "implementer": custom_impl,
+            "adversarial_reviewer": custom_rev,
+        },
+    )
+    plan = engine.run(goal="Tier-2 verdict retry test")
+    assert plan.is_complete()
+    assert plan.get_node("event_selection").retries == 1
+    assert len(impl_calls) == 2
+    assert impl_calls[0]["retry_feedback"] is None
+    fb2 = str(impl_calls[1]["retry_feedback"])
+    assert "Attempt 2:" in fb2
+    assert "REJECTED" in fb2
+    assert "REVIEW_event_selection.md" in fb2
+    assert (ws / "phases" / "event_selection" / "REVIEW_event_selection.md") in impl_calls[1][
+        "relevant_files"
+    ]
+
+
+def test_tier2_missing_verdict_fails_closed(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    arch_handler, dp_handler = _write_single_node_phase0(
+        ws,
+        nodes=[
+            DagNode(
+                id="event_selection",
+                name="Selection",
+                description="select",
+                deliverables=["out.txt"],
+            )
+        ],
+    )
+
+    def custom_impl(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "out.txt").write_text("result", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(
+            success=True,
+            summary="impl",
+            citations=["core §2"],
+            metadata={"tier1_confidence_override": 0.70},
+        )
+
+    def custom_rev(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            "# Review\n\nLooks interesting, no explicit verdict line.\n",
+            encoding="utf-8",
+        )
+        return AgentResult(success=True, summary="Ambiguous review", metadata={})
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(
+            tier1=Tier1Config(),
+            guardrails=GuardrailsConfig(max_retries_per_node=1),
+        ),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={
+            "lead_architect": arch_handler,
+            "sub_data_profiler": dp_handler,
+            "implementer": custom_impl,
+            "adversarial_reviewer": custom_rev,
+        },
+    )
+    with pytest.raises(RuntimeError, match="max_retries_per_node"):
+        engine.run(goal="Missing verdict test")
+    plan = load_dag_plan(ws / "DAG_PLAN.yaml")
+    assert plan.get_node("event_selection").status == NodeStatus.FAILED
+    assert "did not emit a valid Verdict" in (plan.get_node("event_selection").last_error or "")
+
+
+def test_cross_phase_context_handoffs(tmp_path: Path) -> None:
+    from orchestrator.schemas import AnalysisInput, ReferenceDocument, ReferenceSpec, save_dag_plan
+
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    captured: dict[str, object] = {}
+
+    manifest = AnalysisInput(
+        analysis_name="handoff_test",
+        goal="Verify cross-phase context handoffs",
+        references=ReferenceSpec(
+            core=[ReferenceDocument(source="preindexed_core", doc_id="core1")]
+        ),
+    )
+
+    def arch_handler(role_prompt, ctx, skills, mcps):
+        if ctx.pass_name == "pass1":
+            (ws / "RESEARCH_REQUESTS.yaml").write_text(
+                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n",
+                encoding="utf-8",
+            )
+            return AgentResult(success=True, summary="p1")
+        captured["pass2_relevant"] = [p.name for p in ctx.relevant_files]
+        (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+        save_dag_plan(
+            DagPlan(
+                analysis_name="handoff_test",
+                goal=ctx.goal,
+                nodes=[
+                    DagNode(
+                        id="step_a",
+                        name="Step A",
+                        description="first",
+                        deliverables=["a_out.json"],
+                    ),
+                    DagNode(
+                        id="step_b",
+                        name="Step B",
+                        description="second",
+                        depends_on=["step_a"],
+                        deliverables=["b_out.json"],
+                    ),
+                ],
+            ),
+            ws / "DAG_PLAN.yaml",
+        )
+        return AgentResult(success=True, summary="p2")
+
+    def dp_handler(role_prompt, ctx, skills, mcps):
+        (ws / "DATA_PROFILE.md").write_text("# Data\n", encoding="utf-8")
+        return AgentResult(success=True, summary="dp")
+
+    def custom_impl(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        out_name = "a_out.json" if ctx.node_id == "step_a" else "b_out.json"
+        (pdir / out_name).write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        if ctx.node_id == "step_b":
+            captured["step_b_impl_relevant"] = list(ctx.relevant_files)
+            conf = 0.72  # Trigger Tier-2 reviewer on step_b
+        else:
+            conf = 0.95
+        return AgentResult(
+            success=True,
+            summary=f"done {ctx.node_id}",
+            citations=["core1 §1"],
+            metadata={"tier1_confidence_override": conf},
+        )
+
+    def custom_rev(role_prompt, ctx, skills, mcps):
+        captured["step_b_rev_relevant"] = list(ctx.relevant_files)
+        captured["step_b_rev_prompt"] = ctx.task_prompt
+        captured["step_b_rev_meta"] = dict(ctx.metadata)
+        pdir = ws / "phases" / ctx.node_id
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            "# Review\n\n- **Verdict**: APPROVED\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="ok")
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={
+            "lead_architect": arch_handler,
+            "sub_data_profiler": dp_handler,
+            "implementer": custom_impl,
+            "adversarial_reviewer": custom_rev,
+        },
+    )
+    plan = engine.run(goal=manifest.goal, analysis_input=manifest)
+    assert plan.is_complete()
+
+    pass2_rel = captured["pass2_relevant"]
+    assert "ANALYSIS_INPUT.yaml" in pass2_rel
+    assert "INDEXED_REFERENCES.yaml" in pass2_rel
+    assert "RESEARCH_REQUESTS.yaml" in pass2_rel
+    assert "DATA_PROFILE.md" in pass2_rel
+
+    b_impl_rel = captured["step_b_impl_relevant"]
+    assert (ws / "phases" / "step_a" / "a_out.json") in b_impl_rel
+    assert (ws / "ANALYSIS_INPUT.yaml") in b_impl_rel
+    assert (ws / "INDEXED_REFERENCES.yaml") in b_impl_rel
+
+    b_rev_rel = captured["step_b_rev_relevant"]
+    assert (ws / "METHODOLOGY_SPEC.md") in b_rev_rel
+    assert (ws / "DATA_PROFILE.md") in b_rev_rel
+    assert (ws / "INDEXED_REFERENCES.yaml") in b_rev_rel
+    assert (ws / "phases" / "step_b" / "smoke_test.log") in b_rev_rel
+    assert (ws / "phases" / "step_a" / "a_out.json") in b_rev_rel
+    assert "Tier-1 confidence: 0.72" in str(captured["step_b_rev_prompt"])
+    assert captured["step_b_rev_meta"]["tier1_confidence"] == pytest.approx(0.72)

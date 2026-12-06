@@ -10,6 +10,7 @@ from orchestrator.harness_adapter import (
     GenericCLIAdapter,
     MockAdapter,
     WorkspaceContext,
+    build_agent_prompt,
     create_adapter,
 )
 from orchestrator.schemas import McpServerConfig, RoleHarnessConfig, load_harnesses_config
@@ -553,3 +554,25 @@ def test_generic_cli_adapter_scoped_gemini_mcp_settings(
     )
     with pytest.raises(ValueError, match="resolves outside workspace"):
         GenericCLIAdapter(cfg_escape).run_agent("Review", ctx_fresh, [], mcps)
+
+
+def test_build_agent_prompt_includes_and_omits_retry_feedback(tmp_path: Path) -> None:
+    ctx_clean = WorkspaceContext(
+        goal="Goal",
+        workspace_dir=tmp_path,
+        repo_root=tmp_path,
+        role_name="implementer",
+    )
+    prompt_clean = build_agent_prompt(ctx_clean, [], {})
+    assert "## Previous Attempt Feedback" not in prompt_clean
+
+    ctx_retry = WorkspaceContext(
+        goal="Goal",
+        workspace_dir=tmp_path,
+        repo_root=tmp_path,
+        role_name="implementer",
+        retry_feedback="Attempt 2: fix mass window bounds per REVIEW_event_selection.md",
+    )
+    prompt_retry = build_agent_prompt(ctx_retry, [], {})
+    assert "## Previous Attempt Feedback (Fix Before Finishing)" in prompt_retry
+    assert "fix mass window bounds per REVIEW_event_selection.md" in prompt_retry

@@ -31,6 +31,7 @@ from orchestrator.schemas import (
     load_research_requests,
     mark_tickets_resolved,
     parse_regression_tickets,
+    parse_review_verdict,
     save_analysis_input,
     save_dag_plan,
     save_indexed_references,
@@ -250,3 +251,21 @@ def test_ingest_wire_contract_serialization_and_parsing() -> None:
     assert parsed.results[1].doc_id is None
     assert parsed.results[1].error == "Invalid PDF"
     assert parsed.model_extra == {"backend": "vector_rag"}
+
+
+def test_parse_review_verdict_variants(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.md"
+    assert parse_review_verdict(missing) is None
+
+    review = tmp_path / "REVIEW_node.md"
+    cases = [
+        ("# Review\n\n- **Verdict**: APPROVED\n", "approved"),
+        ("# Review\n\n- **Verdict:** REJECTED\n", "rejected"),
+        ("# Review\n\n* **Verdict**: `REGRESSED`\n", "regressed"),
+        ("# Review\n\nVerdict: **FAILED**\n", "failed"),
+        ("## Verdict: RETRY\n- Details\n", "retry"),
+        ("# Review\n\nNo decision line here.\n", None),
+    ]
+    for content, expected in cases:
+        review.write_text(content, encoding="utf-8")
+        assert parse_review_verdict(review) == expected

@@ -44,6 +44,7 @@ from orchestrator.schemas import (
     load_research_requests,
     mark_tickets_resolved,
     parse_regression_tickets,
+    parse_review_verdict,
     save_analysis_input,
     save_dag_plan,
     save_indexed_references,
@@ -293,6 +294,38 @@ class OrchestratorEngine:
         with self._cost_lock:
             self.total_cost_usd += res.cost_usd
         return res
+
+    @staticmethod
+    def _dedupe_existing_paths(paths: list[Path]) -> list[Path]:
+        seen: set[Path] = set()
+        result: list[Path] = []
+        for path in paths:
+            if path.exists() and path not in seen:
+                seen.add(path)
+                result.append(path)
+        return result
+
+    def _collect_upstream_deliverables(self, plan: DagPlan, node: DagNode) -> list[Path]:
+        collected: list[Path] = []
+        for dep_id in node.depends_on:
+            dep_dir = self.workspace_dir / "phases" / dep_id
+            if not dep_dir.exists():
+                continue
+            dep_node = plan.get_node(dep_id)
+            if dep_node.deliverables:
+                for rel in dep_node.deliverables:
+                    candidate = dep_dir / rel
+                    if candidate.exists():
+                        collected.append(candidate)
+            else:
+                collected.extend(
+                    sorted(
+                        p
+                        for p in dep_dir.iterdir()
+                        if p.is_file() and not p.name.startswith(".")
+                    )
+                )
+        return collected
 
     def _check_budget(self) -> None:
         limit = self.thresholds_config.guardrails.max_total_cost_usd
@@ -610,8 +643,15 @@ class OrchestratorEngine:
         # Pass 2: Lead Architect synthesizes METHODOLOGY_SPEC.md + DAG_PLAN.yaml
         briefs_dir = self.workspace_dir / "research_briefs"
         discovered_briefs = sorted(briefs_dir.glob("*.md")) if briefs_dir.exists() else []
-        relevant = sorted(
-            {*brief_files, *discovered_briefs, self.workspace_dir / "DATA_PROFILE.md"}
+        relevant = self._dedupe_existing_paths(
+            [
+                self.workspace_dir / "ANALYSIS_INPUT.yaml",
+                self.workspace_dir / "INDEXED_REFERENCES.yaml",
+                req_path,
+                self.workspace_dir / "DATA_PROFILE.md",
+                *brief_files,
+                *discovered_briefs,
+            ]
         )
 
         pass2_ctx = WorkspaceContext(
@@ -624,7 +664,7 @@ class OrchestratorEngine:
             task_prompt=(
                 "Synthesize METHODOLOGY_SPEC.md and DAG_PLAN.yaml from all collected briefs."
             ),
-            relevant_files=[p for p in relevant if p.exists()],
+            relevant_files=relevant,
         )
         p2_res = self._invoke_role("lead_architect", pass2_ctx)
         if not p2_res.success:
@@ -725,11 +765,30 @@ class OrchestratorEngine:
             if t.status == "open" and t.target_node == node.id
         ]
         briefs_dir = self.workspace_dir / "research_briefs"
-        relevant = [spec_path]
-        if (self.workspace_dir / "DATA_PROFILE.md").exists():
-            relevant.append(self.workspace_dir / "DATA_PROFILE.md")
-        if briefs_dir.exists():
-            relevant.extend(sorted(briefs_dir.glob("*.md")))
+        relevant = self._dedupe_existing_paths(
+            [
+                spec_path,
+                self.workspace_dir / "DATA_PROFILE.md",
+                self.workspace_dir / "ANALYSIS_INPUT.yaml",
+                self.workspace_dir / "INDEXED_REFERENCES.yaml",
+                *(sorted(briefs_dir.glob("*.md")) if briefs_dir.exists() else []),
+                *self._collect_upstream_deliverables(plan, node),
+            ]
+        )
+        review_path = phase_dir / f"REVIEW_{node.id}.md"
+        retry_feedback: str | None = None
+        if node.retries > 0 or node.last_error:
+            fb_lines = [
+                f"Attempt {node.retries + 1}: previous attempt did not pass verification."
+            ]
+            if node.last_error:
+                fb_lines.append(f"Failure reason: {node.last_error}")
+            if review_path.exists():
+                relevant = self._dedupe_existing_paths([*relevant, review_path])
+                fb_lines.append(
+                    f"Inspect the prior Tier-2 audit at {review_path} and address all findings."
+                )
+            retry_feedback = "\n".join(fb_lines)
 
         impl_ctx = WorkspaceContext(
             goal=plan.goal,
@@ -740,6 +799,7 @@ class OrchestratorEngine:
             task_prompt=f"{node.name}: {node.description}\nDeliverables: {node.deliverables}",
             relevant_files=relevant,
             open_tickets=open_tickets,
+            retry_feedback=retry_feedback,
         )
         impl_res = self._invoke_role("implementer", impl_ctx)
         self._check_budget()
@@ -810,6 +870,22 @@ class OrchestratorEngine:
         deliverable_paths = [
             phase_dir / rel for rel in node.deliverables if (phase_dir / rel).exists()
         ]
+        reviewer_relevant = self._dedupe_existing_paths(
+            [
+                spec_path,
+                self.workspace_dir / "DATA_PROFILE.md",
+                self.workspace_dir / "INDEXED_REFERENCES.yaml",
+                *deliverable_paths,
+                phase_dir / "smoke_test.log",
+                *self._collect_upstream_deliverables(plan, node),
+            ]
+        )
+        t1_lines = [
+            f"Tier-1 confidence: {t1_eval.confidence:.2f}",
+            f"Tier-1 rationale: {t1_eval.rationale}",
+        ]
+        if t1_eval.findings:
+            t1_lines.append(f"Tier-1 findings: {'; '.join(t1_eval.findings)}")
         rev_ctx = WorkspaceContext(
             goal=plan.goal,
             workspace_dir=self.workspace_dir,
@@ -819,10 +895,17 @@ class OrchestratorEngine:
             task_prompt=(
                 f"Audit node '{node.id}' deliverables against METHODOLOGY_SPEC.md, "
                 "citations, and plots. Emit REVIEW_<node>.md and append any upstream "
-                "defects to REGRESSION_TICKETS.md."
+                "defects to REGRESSION_TICKETS.md.\n" + "\n".join(t1_lines)
             ),
-            relevant_files=[spec_path, *deliverable_paths],
+            relevant_files=reviewer_relevant,
+            metadata={
+                "tier1_confidence": t1_eval.confidence,
+                "tier1_rationale": t1_eval.rationale,
+                "tier1_findings": list(t1_eval.findings),
+            },
         )
+        # Remove any stale review so a prior attempt's verdict can never be read as fresh.
+        review_path.unlink(missing_ok=True)
         rev_res = self._invoke_role("adversarial_reviewer", rev_ctx)
         self._check_budget()
 
@@ -841,15 +924,34 @@ class OrchestratorEngine:
             )
             return
 
-        verdict = str(rev_res.metadata.get("verdict", "")).lower()
-        if not rev_res.success or verdict in {"rejected", "retry", "failed"}:
+        file_verdict = parse_review_verdict(review_path)
+        meta_verdict = str(rev_res.metadata.get("verdict", "")).strip().lower() or None
+        # Fail closed: if either source is non-approved, that wins (file preferred).
+        found = [v for v in (file_verdict, meta_verdict) if v]
+        non_approved = [v for v in found if v != "approved"]
+        verdict = non_approved[0] if non_approved else ("approved" if found else None)
+        if not rev_res.success or verdict != "approved":
+            if not rev_res.success:
+                reason = f"Tier-2 reviewer failed: {rev_res.error or rev_res.summary}"
+            elif verdict is None:
+                reason = (
+                    f"Tier-2 reviewer did not emit a valid Verdict in {review_path.name} "
+                    f"(summary: {rev_res.summary})"
+                )
+            elif verdict == "regressed":
+                reason = (
+                    f"Tier-2 reviewer returned REGRESSED in {review_path.name} without appending "
+                    f"a new open ticket to REGRESSION_TICKETS.md (summary: {rev_res.summary})"
+                )
+            else:
+                reason = f"Tier-2 reviewer verdict '{verdict.upper()}': {rev_res.summary}"
             self._handle_retry(
                 plan=plan,
                 node=node,
                 dag_path=dag_path,
                 impl_res=impl_res,
                 confidence=t1_eval.confidence,
-                reason=rev_res.summary,
+                reason=reason,
             )
             return
 

@@ -24,6 +24,7 @@ class WorkspaceContext:
     task_prompt: str = ""
     relevant_files: list[Path] = field(default_factory=list)
     open_tickets: list[RegressionTicket] = field(default_factory=list)
+    retry_feedback: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -91,6 +92,8 @@ def build_agent_prompt(
             for t in ctx.open_tickets
         )
         parts.append(f"## Open Regression Tickets Targeting This Node\n{ticket_lines}")
+    if ctx.retry_feedback:
+        parts.append(f"## Previous Attempt Feedback (Fix Before Finishing)\n{ctx.retry_feedback}")
     if not allow_internal_subagents:
         parts.append(
             "## Execution Constraints\n"
