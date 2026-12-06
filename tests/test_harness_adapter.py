@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from orchestrator.harness_adapter import (
     AgentResult,
     ClaudeCodeAdapter,
@@ -333,3 +335,221 @@ def test_default_harnesses_yaml_subagent_and_output_policy() -> None:
     assert cfg.roles["implementer"].allow_internal_subagents is True
     assert cfg.roles["adversarial_reviewer"].allow_internal_subagents is True
     assert cfg.roles["adversarial_reviewer"].output_format == "json"
+
+    for claude_role in (
+        "lead_architect",
+        "sub_literature_scout",
+        "sub_code_archaeologist",
+        "sub_data_profiler",
+        "implementer",
+    ):
+        assert cfg.roles[claude_role].permission_mode == "acceptEdits"
+
+    rev_cfg = cfg.roles["adversarial_reviewer"]
+    assert "-m" in rev_cfg.args_template
+    assert "{model}" in rev_cfg.args_template
+    assert "--approval-mode" in rev_cfg.args_template
+    assert "yolo" in rev_cfg.args_template
+    assert rev_cfg.mcp_settings_path == ".gemini/settings.json"
+
+
+def test_claude_code_adapter_headless_permissions_and_mcp_tool_scoping(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude")
+    repo_dir = tmp_path / "repo"
+    ws_dir = tmp_path / "ws"
+    repo_dir.mkdir()
+    ws_dir.mkdir()
+
+    mcps = {
+        "knowledgebase": McpServerConfig(
+            category="knowledgebase",
+            access="read_only",
+            command="kb-mcp",
+            allowed_tools=["search", "get_section"],
+        ),
+        "experiment-compute": McpServerConfig(
+            category="compute",
+            access="read_write",
+            command="compute-mcp",
+        ),
+    }
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        return MagicMock(returncode=0, stdout='{"result": "OK"}', stderr="")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    # 1. Distinct repo_root != workspace_dir:
+    # adds --permission-mode, --add-dir, --strict-mcp-config, --allowedTools
+    cfg = RoleHarnessConfig(
+        adapter="claude_code",
+        model="claude-sonnet-4-20250514",
+        permission_mode="acceptEdits",
+        allowed_tools=["Read", "Grep"],
+        strict_mcp_config=True,
+        allow_internal_subagents=True,
+    )
+    ctx_diff = WorkspaceContext(
+        goal="Goal",
+        workspace_dir=ws_dir,
+        repo_root=repo_dir,
+        role_name="implementer",
+    )
+    res = ClaudeCodeAdapter(cfg).run_agent("Role prompt", ctx_diff, [], mcps)
+    assert res.success is True
+    cmd1 = captured_cmds[-1]
+    assert cmd1[cmd1.index("--permission-mode") + 1] == "acceptEdits"
+    assert cmd1[cmd1.index("--add-dir") + 1] == str(repo_dir.resolve())
+    assert "--strict-mcp-config" in cmd1
+    allowed_val = cmd1[cmd1.index("--allowedTools") + 1]
+    assert allowed_val == (
+        "Read,Grep,mcp__experiment-compute__*,"
+        "mcp__knowledgebase__search,mcp__knowledgebase__get_section"
+    )
+
+    # 2. Equal repo_root == workspace_dir -> omits --add-dir
+    ctx_same = WorkspaceContext(
+        goal="Goal",
+        workspace_dir=ws_dir,
+        repo_root=ws_dir,
+        role_name="implementer",
+    )
+    ClaudeCodeAdapter(cfg).run_agent("Role prompt", ctx_same, [], mcps)
+    cmd2 = captured_cmds[-1]
+    assert "--add-dir" not in cmd2
+
+    # 3. Flags present in args_template are NOT duplicated
+    cfg_custom = RoleHarnessConfig(
+        adapter="claude_code",
+        permission_mode="acceptEdits",
+        allowed_tools=["Read"],
+        strict_mcp_config=True,
+        args_template=[
+            "--permission-mode",
+            "dontAsk",
+            "--allowedTools",
+            "Read,Edit",
+            "--add-dir",
+            str(repo_dir),
+            "--strict-mcp-config",
+        ],
+    )
+    ClaudeCodeAdapter(cfg_custom).run_agent("Role prompt", ctx_diff, [], mcps)
+    cmd3 = captured_cmds[-1]
+    assert cmd3.count("--permission-mode") == 1
+    assert cmd3[cmd3.index("--permission-mode") + 1] == "dontAsk"
+    assert cmd3.count("--allowedTools") == 1
+    assert cmd3[cmd3.index("--allowedTools") + 1] == "Read,Edit"
+    assert cmd3.count("--add-dir") == 1
+    assert cmd3.count("--strict-mcp-config") == 1
+
+
+def test_generic_cli_adapter_scoped_gemini_mcp_settings(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/gemini")
+    mcps = {
+        "knowledgebase": McpServerConfig(
+            category="knowledgebase",
+            access="read_only",
+            transport="streamable_http",
+            url="http://localhost:8000/mcp",
+            headers={"Authorization": "Bearer secret"},
+        ),
+        "legacy-sse": McpServerConfig(
+            category="code_archaeology",
+            access="read_only",
+            transport="sse",
+            url="http://localhost:8001/sse",
+        ),
+        "local-stdio": McpServerConfig(
+            category="code_archaeology",
+            access="read_only",
+            transport="stdio",
+            command="kb-mcp",
+            args=["--read-only"],
+        ),
+    }
+
+    ws_fresh = tmp_path / "fresh_ws"
+    ws_fresh.mkdir()
+    observed_settings: list[dict] = []
+
+    def fake_run(cmd, **kwargs):
+        settings_file = Path(kwargs["cwd"]) / ".gemini" / "settings.json"
+        assert settings_file.exists()
+        observed_settings.append(json.loads(settings_file.read_text(encoding="utf-8")))
+        return MagicMock(
+            returncode=0,
+            stdout=json.dumps({"response": "Verdict: APPROVED"}),
+            stderr="",
+        )
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    cfg = RoleHarnessConfig(
+        adapter="generic_cli",
+        model="gemini-2.5-pro",
+        command="gemini",
+        args_template=["-m", "{model}", "-p", "{prompt}", "--output-format", "json"],
+        output_format="json",
+        mcp_settings_path=".gemini/settings.json",
+    )
+    ctx_fresh = WorkspaceContext(
+        goal="Goal",
+        workspace_dir=ws_fresh,
+        repo_root=tmp_path,
+        role_name="adversarial_reviewer",
+    )
+    res = GenericCLIAdapter(cfg).run_agent("Review", ctx_fresh, [], mcps)
+    assert res.success is True
+    assert len(observed_settings) == 1
+    mcp_servers = observed_settings[0]["mcpServers"]
+    assert mcp_servers["knowledgebase"] == {
+        "httpUrl": "http://localhost:8000/mcp",
+        "headers": {"Authorization": "Bearer secret"},
+    }
+    assert mcp_servers["legacy-sse"] == {"url": "http://localhost:8001/sse"}
+    assert mcp_servers["local-stdio"] == {"command": "kb-mcp", "args": ["--read-only"]}
+    # Scoped file and empty created .gemini/ directory are cleaned up afterward
+    assert not (ws_fresh / ".gemini" / "settings.json").exists()
+    assert not (ws_fresh / ".gemini").exists()
+
+    # Pre-existing .gemini/settings.json keeps existing keys during run & restores original bytes
+    ws_existing = tmp_path / "existing_ws"
+    (ws_existing / ".gemini").mkdir(parents=True)
+    existing_file = ws_existing / ".gemini" / "settings.json"
+    original_raw = '{\n  "theme": "dark",\n  "mcpServers": {"user_srv": {"command": "old"}}\n}\n'
+    existing_file.write_text(original_raw, encoding="utf-8")
+
+    ctx_existing = WorkspaceContext(
+        goal="Goal",
+        workspace_dir=ws_existing,
+        repo_root=tmp_path,
+        role_name="adversarial_reviewer",
+    )
+    GenericCLIAdapter(cfg).run_agent("Review", ctx_existing, [], mcps)
+    assert len(observed_settings) == 2
+    assert observed_settings[1]["theme"] == "dark"
+    assert set(observed_settings[1]["mcpServers"].keys()) == {
+        "knowledgebase",
+        "legacy-sse",
+        "local-stdio",
+    }
+    assert existing_file.read_text(encoding="utf-8") == original_raw
+
+    # Path escaping workspace raises ValueError
+    cfg_escape = RoleHarnessConfig(
+        adapter="generic_cli",
+        model="gemini-2.5-pro",
+        command="gemini",
+        args_template=["-p", "{prompt}"],
+        mcp_settings_path="../escape.json",
+    )
+    with pytest.raises(ValueError, match="resolves outside workspace"):
+        GenericCLIAdapter(cfg_escape).run_agent("Review", ctx_fresh, [], mcps)

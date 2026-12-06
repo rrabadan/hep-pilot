@@ -8,12 +8,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from orchestrator.mcp_client import write_scoped_mcp_json
 from orchestrator.schemas import (
@@ -122,6 +124,108 @@ def build_agent_prompt(
     return "\n\n".join(parts)
 
 
+_SETTINGS_LOCKS_GUARD = threading.Lock()
+_SETTINGS_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_settings_lock(path: Path) -> threading.Lock:
+    with _SETTINGS_LOCKS_GUARD:
+        lock = _SETTINGS_LOCKS.get(path)
+        if lock is None:
+            lock = threading.Lock()
+            _SETTINGS_LOCKS[path] = lock
+        return lock
+
+
+def _has_flag(args: list[str], *flags: str) -> bool:
+    """Return True if any flag in `flags` appears in `args` (exact or `--flag=...`)."""
+    return any(a == flag or a.startswith(f"{flag}=") for a in args for flag in flags)
+
+
+def _build_claude_allowed_tools(
+    explicit_tools: list[str],
+    mcp_config: dict[str, McpServerConfig] | None,
+) -> list[str]:
+    """Combine explicit `--allowedTools` entries with MCP server tool patterns."""
+    tools: list[str] = []
+    seen: set[str] = set()
+
+    def _add(item: str) -> None:
+        if item and item not in seen:
+            seen.add(item)
+            tools.append(item)
+
+    for tool in explicit_tools:
+        _add(tool)
+    for server_name in sorted((mcp_config or {}).keys()):
+        srv = mcp_config[server_name]  # type: ignore[index]
+        if srv.allowed_tools:
+            for tool in srv.allowed_tools:
+                _add(f"mcp__{server_name}__{tool}")
+        else:
+            _add(f"mcp__{server_name}__*")
+    return tools
+
+
+@contextmanager
+def _scoped_workspace_mcp_settings(
+    workspace_dir: Path,
+    rel_path: str,
+    mcp_config: dict[str, McpServerConfig],
+    *,
+    style: Literal["standard", "gemini"],
+) -> Iterator[Path]:
+    """Temporarily inject scoped `mcpServers` into a workspace settings file and restore on exit."""
+    ws_root = workspace_dir.resolve()
+    target = (ws_root / rel_path).resolve()
+    if not target.is_relative_to(ws_root) or target == ws_root:
+        raise ValueError(
+            f"mcp_settings_path '{rel_path}' resolves outside workspace '{ws_root}': {target}"
+        )
+
+    lock = _get_settings_lock(target)
+    with lock:
+        existed = target.exists()
+        original_bytes = target.read_bytes() if existed else None
+
+        created_dirs: list[Path] = []
+        cur = target.parent
+        while cur != ws_root and cur.is_relative_to(ws_root):
+            if not cur.exists():
+                created_dirs.append(cur)
+            cur = cur.parent
+
+        data: dict[str, Any] = {}
+        if original_bytes is not None:
+            try:
+                parsed = json.loads(original_bytes.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    data = parsed
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                data = {}
+
+        data["mcpServers"] = {
+            name: srv.to_harness_dict(style=style) for name, srv in sorted(mcp_config.items())
+        }
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+        try:
+            yield target
+        finally:
+            if existed and original_bytes is not None:
+                target.write_bytes(original_bytes)
+            else:
+                if target.exists():
+                    target.unlink()
+                for d in created_dirs:
+                    if d.is_dir():
+                        try:
+                            d.rmdir()
+                        except OSError:
+                            break
+
+
 class HarnessAdapter(ABC):
     """Abstract interface wrapping any LLM coding harness."""
 
@@ -154,6 +258,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
         prompt: str,
         role_prompt: str,
         mcp_json_path: Path | None,
+        mcp_config: dict[str, McpServerConfig] | None = None,
+        add_dirs: list[Path] | None = None,
     ) -> list[str]:
         cmd = [
             self.config.command or "claude",
@@ -166,11 +272,26 @@ class ClaudeCodeAdapter(HarnessAdapter):
         ]
         if self.config.model and self.config.model != "default":
             cmd.extend(["--model", self.config.model])
+        if self.config.permission_mode and not _has_flag(
+            self.config.args_template, "--permission-mode"
+        ):
+            cmd.extend(["--permission-mode", self.config.permission_mode])
+        if add_dirs and not _has_flag(self.config.args_template, "--add-dir"):
+            for directory in add_dirs:
+                cmd.extend(["--add-dir", str(directory)])
         if mcp_json_path is not None:
             cmd.extend(["--mcp-config", str(mcp_json_path)])
-        if not self.config.allow_internal_subagents and not any(
-            a == "--disallowedTools" or a.startswith("--disallowedTools=")
-            for a in self.config.args_template
+        if self.config.strict_mcp_config and not _has_flag(
+            self.config.args_template, "--strict-mcp-config"
+        ):
+            cmd.append("--strict-mcp-config")
+        allowed_tools = _build_claude_allowed_tools(self.config.allowed_tools, mcp_config)
+        if allowed_tools and not _has_flag(
+            self.config.args_template, "--allowedTools", "--allowed-tools"
+        ):
+            cmd.extend(["--allowedTools", ",".join(allowed_tools)])
+        if not self.config.allow_internal_subagents and not _has_flag(
+            self.config.args_template, "--disallowedTools", "--disallowed-tools"
         ):
             cmd.extend(["--disallowedTools", "Agent,Task"])
         if self.config.args_template:
@@ -204,6 +325,10 @@ class ClaudeCodeAdapter(HarnessAdapter):
         env.update(self.config.env)
         env["HEP_ALLOW_INTERNAL_SUBAGENTS"] = "1" if self.config.allow_internal_subagents else "0"
 
+        repo_resolved = workspace_context.repo_root.resolve()
+        ws_resolved = workspace_context.workspace_dir.resolve()
+        add_dirs = [repo_resolved] if repo_resolved != ws_resolved else []
+
         with tempfile.TemporaryDirectory() as tmpdir:
             mcp_json_path: Path | None = None
             if mcp_config:
@@ -212,6 +337,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 prompt=prompt,
                 role_prompt=role_prompt,
                 mcp_json_path=mcp_json_path,
+                mcp_config=mcp_config,
+                add_dirs=add_dirs,
             )
             try:
                 proc = subprocess.run(
@@ -568,23 +695,41 @@ class GenericCLIAdapter(HarnessAdapter):
                 "prompt_file": str(prompt_file),
                 "model": self.config.model,
                 "workspace": str(workspace_context.workspace_dir),
+                "repo_root": str(workspace_context.repo_root),
                 "mcp_config": str(mcp_json_path),
             }
             args = [a.format(**substitutions) for a in self.config.args_template]
             cmd = [binary, *args]
             stdin_data = full_prompt if self.config.prompt_mode == "stdin" else None
 
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    input=stdin_data,
-                    cwd=str(workspace_context.workspace_dir),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.config.timeout_seconds,
-                    check=False,
+            if self.config.mcp_settings_path and mcp_config:
+                style: Literal["standard", "gemini"] = (
+                    "gemini"
+                    if Path(self.config.mcp_settings_path).parts[:1] == (".gemini",)
+                    or Path(binary).name == "gemini"
+                    else "standard"
                 )
+                settings_ctx = _scoped_workspace_mcp_settings(
+                    workspace_context.workspace_dir,
+                    self.config.mcp_settings_path,
+                    mcp_config,
+                    style=style,
+                )
+            else:
+                settings_ctx = nullcontext()
+
+            try:
+                with settings_ctx:
+                    proc = subprocess.run(
+                        cmd,
+                        input=stdin_data,
+                        cwd=str(workspace_context.workspace_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=self.config.timeout_seconds,
+                        check=False,
+                    )
             except subprocess.TimeoutExpired:
                 return AgentResult(
                     success=False,

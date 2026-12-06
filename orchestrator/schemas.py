@@ -550,6 +550,10 @@ class RoleHarnessConfig(BaseModel):
     prompt_mode: Literal["arg", "stdin", "file"] = "arg"
     output_format: Literal["text", "json", "jsonl"] = "text"
     allow_internal_subagents: bool = False
+    permission_mode: str | None = None
+    allowed_tools: list[str] = Field(default_factory=list)
+    strict_mcp_config: bool = False
+    mcp_settings_path: str | None = None
     timeout_seconds: int = 300
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
@@ -620,8 +624,10 @@ class McpServerConfig(BaseModel):
             raise ValueError(f"MCP server with transport='{self.transport}' requires 'url'")
         return self
 
-    def to_harness_dict(self) -> dict[str, Any]:
-        """Serialize standard MCP client fields without framework-only metadata."""
+    def to_harness_dict(
+        self, *, style: Literal["standard", "gemini"] = "standard"
+    ) -> dict[str, Any]:
+        """Serialize standard or Gemini MCP client fields without framework-only metadata."""
         if self.transport == "stdio":
             data: dict[str, Any] = {
                 "command": self.command,
@@ -633,10 +639,16 @@ class McpServerConfig(BaseModel):
                 data["cwd"] = self.cwd
             return data
 
-        data = {
-            "type": "http" if self.transport == "streamable_http" else "sse",
-            "url": self.url,
-        }
+        if style == "gemini":
+            if self.transport == "streamable_http":
+                data = {"httpUrl": self.url}
+            else:
+                data = {"url": self.url}
+        else:
+            data = {
+                "type": "http" if self.transport == "streamable_http" else "sse",
+                "url": self.url,
+            }
         if self.headers:
             data["headers"] = dict(self.headers)
         return data

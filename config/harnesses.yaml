@@ -2,6 +2,10 @@
 # Optional per-role fields:
 #   allow_internal_subagents: false (default) | true  # block harness subagents on orchestrator/scout roles
 #   output_format: "text" | "json" | "jsonl"          # parse rolled-up token/cost usage for generic_cli
+#   permission_mode: "acceptEdits" | "dontAsk" | "bypassPermissions" | "default"
+#   allowed_tools: ["Read", "Grep", ...]              # explicit Claude Code --allowedTools (MCP tools added automatically)
+#   strict_mcp_config: false | true                   # pass --strict-mcp-config to ignore global MCP configs
+#   mcp_settings_path: ".gemini/settings.json"        # workspace-relative settings file for temporary scoped mcpServers
 #   mcp_categories: ["knowledgebase", "code_archaeology", "compute", "custom"]
 #   mcp_servers: ["knowledgebase", "github", "gitlab", ...]   # explicit server names in mcp_servers.json
 #   mcp_max_access: "read_only" | "read_write"
@@ -13,6 +17,7 @@ roles:
     command: claude
     args_template: []
     allow_internal_subagents: false
+    permission_mode: acceptEdits
     timeout_seconds: 300
     input_cost_per_1m: 3.0
     output_cost_per_1m: 15.0
@@ -23,6 +28,7 @@ roles:
     command: claude
     args_template: []
     allow_internal_subagents: false
+    permission_mode: acceptEdits
     timeout_seconds: 180
     input_cost_per_1m: 0.8
     output_cost_per_1m: 4.0
@@ -33,6 +39,7 @@ roles:
     command: claude
     args_template: []
     allow_internal_subagents: false
+    permission_mode: acceptEdits
     timeout_seconds: 180
     input_cost_per_1m: 0.8
     output_cost_per_1m: 4.0
@@ -43,6 +50,7 @@ roles:
     command: claude
     args_template: []
     allow_internal_subagents: false
+    permission_mode: acceptEdits
     timeout_seconds: 180
     input_cost_per_1m: 0.8
     output_cost_per_1m: 4.0
@@ -53,6 +61,7 @@ roles:
     command: claude
     args_template: []
     allow_internal_subagents: true
+    permission_mode: acceptEdits
     timeout_seconds: 600
     input_cost_per_1m: 3.0
     output_cost_per_1m: 15.0
@@ -62,10 +71,11 @@ roles:
     adapter: generic_cli
     model: gemini-2.5-pro
     command: gemini
-    args_template: ["-p", "{prompt}", "--output-format", "json"]
+    args_template: ["-m", "{model}", "-p", "{prompt}", "--output-format", "json", "--approval-mode", "yolo"]
     prompt_mode: arg
     output_format: json
     allow_internal_subagents: true
+    mcp_settings_path: .gemini/settings.json
     timeout_seconds: 300
     input_cost_per_1m: 1.25
     output_cost_per_1m: 10.0
