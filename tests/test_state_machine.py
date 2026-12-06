@@ -746,3 +746,137 @@ def test_transcripts_and_live_progress_logging(tmp_path: Path) -> None:
     assert "[fit_step] Tier-1 gate:" in joined
     assert "[fit_step] APPROVED" in joined
     assert "Run finished: complete=True" in joined
+
+
+def test_workspace_gitignore_excludes_large_binaries_and_invalidated(tmp_path: Path) -> None:
+    import subprocess
+
+    from orchestrator.state_machine import GitProvenanceManager
+    from orchestrator.telemetry import ProvenanceLogger
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "run.py").write_text("print('hi')\n", encoding="utf-8")
+    (ws / "phases" / "step1").mkdir(parents=True)
+    (ws / "phases" / "step1" / "cutflow.json").write_text('{"n": 10}\n', encoding="utf-8")
+
+    # Binary/transient files that MUST be ignored by auto-generated .gitignore
+    ignored_files = [
+        ws / "phases" / "step1" / "skim.root",
+        ws / "phases" / "step1" / "events.parquet",
+        ws / "phases" / "step1" / "cache.h5",
+        ws / "phases" / "step1" / "model.pkl",
+        ws / "phases" / "step1" / "arrays.npz",
+        ws / "phases" / "step1" / "weights.npy",
+        ws / "phases" / "step1" / "__pycache__" / "run.cpython-313.pyc",
+        ws / ".invalidated" / "20260101_TICKET1" / "step1" / "old.json",
+        ws / ".gemini" / "settings.json",
+        ws / "logs" / "0001.log",
+    ]
+    for path in ignored_files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("binary-or-transient", encoding="utf-8")
+
+    mgr = GitProvenanceManager(ws, ProvenanceLogger(ws))
+    sha = mgr.commit_phase(
+        node_id="step1",
+        message="phase(step1): approved",
+        artifact_paths=[ws / "phases" / "step1" / "cutflow.json"],
+        data_paths=[],
+        command="hep-pilot run",
+        status="approved",
+    )
+    assert sha != "uncommitted"
+    assert (ws / ".gitignore").is_file()
+
+    ls = subprocess.run(
+        ["git", "-C", str(ws), "ls-files"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tracked = set(ls.stdout.splitlines())
+    assert ".gitignore" in tracked
+    assert "run.py" in tracked
+    assert "phases/step1/cutflow.json" in tracked
+    for bad in (
+        "phases/step1/skim.root",
+        "phases/step1/events.parquet",
+        "phases/step1/cache.h5",
+        "phases/step1/model.pkl",
+        "phases/step1/arrays.npz",
+        "phases/step1/weights.npy",
+        "phases/step1/__pycache__/run.cpython-313.pyc",
+        ".invalidated/20260101_TICKET1/step1/old.json",
+        ".gemini/settings.json",
+        "logs/0001.log",
+    ):
+        assert bad not in tracked
+
+    # Pre-existing custom .gitignore is preserved untouched
+    ws_custom = tmp_path / "ws_custom"
+    ws_custom.mkdir()
+    custom_gitignore = ws_custom / ".gitignore"
+    custom_gitignore.write_text("# custom rules\n*.custom\n", encoding="utf-8")
+    GitProvenanceManager(ws_custom, ProvenanceLogger(ws_custom)).ensure_repo()
+    assert custom_gitignore.read_text(encoding="utf-8") == "# custom rules\n*.custom\n"
+
+
+def test_dataset_provenance_hashing_cached_and_preserves_remote_uris(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from orchestrator.state_machine import GitProvenanceManager
+    from orchestrator.telemetry import ProvenanceLogger, sha256_file
+
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    local_data = tmp_path / "events.json"
+    local_data.write_text('{"events": [1, 2, 3]}', encoding="utf-8")
+    remote_uri = "root://eospublic.cern.ch//eos/opendata/cms/z_mumu.root"
+
+    sha_calls: list[Path] = []
+    real_sha = sha256_file
+
+    def spy_sha(path: Path) -> str:
+        sha_calls.append(path)
+        return real_sha(path)
+
+    monkeypatch.setattr("orchestrator.telemetry.sha256_file", spy_sha)
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=McpServersConfig(),
+    )
+    engine._register_data_target(str(local_data))
+    engine._register_data_target(remote_uri)
+    engine._register_data_target("data/*.root")
+
+    assert remote_uri in engine._data_paths
+    assert str(repo_root / "data/*.root") in engine._data_paths
+    assert local_data in engine._data_paths
+
+    mgr = GitProvenanceManager(ws, ProvenanceLogger(ws))
+    for i in range(2):
+        (ws / f"out_{i}.txt").write_text(f"ok {i}", encoding="utf-8")
+        mgr.commit_phase(
+            node_id=f"n{i}",
+            message=f"phase {i}",
+            artifact_paths=[],
+            data_paths=[local_data, remote_uri],
+            command="hep-pilot run",
+            status="approved",
+        )
+
+    # Local dataset SHA-256 was computed once and reused across both commits
+    assert sha_calls == [local_data]
+
+    prov_lines = (ws / "provenance.jsonl").read_text(encoding="utf-8").splitlines()
+    prov_entries = [json.loads(line) for line in prov_lines]
+    assert len(prov_entries) == 2
+    for entry in prov_entries:
+        assert len(entry["data_hashes"][str(local_data)]) == 64
+        assert entry["data_hashes"][remote_uri] == "uri:root"

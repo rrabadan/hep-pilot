@@ -8,6 +8,8 @@ from orchestrator.telemetry import (
     ProvenanceLogger,
     TelemetryManager,
     TranscriptLogger,
+    hash_paths,
+    sha256_file,
 )
 
 
@@ -110,3 +112,57 @@ def test_transcript_logger_writes_structured_unique_logs(tmp_path: Path) -> None
 
     assert len(set(paths)) == 8
     assert all(p.is_file() for p in paths)
+
+
+def test_hash_paths_size_threshold_dir_glob_and_remote_uris(
+    monkeypatch, tmp_path: Path
+) -> None:
+    small = tmp_path / "small.json"
+    small.write_text('{"ok": true}', encoding="utf-8")
+
+    large = tmp_path / "large.bin"
+    large.write_bytes(b"x" * 256)
+
+    data_dir = tmp_path / "ntuples"
+    (data_dir / "sub").mkdir(parents=True)
+    f1 = data_dir / "a.txt"
+    f2 = data_dir / "sub" / "b.txt"
+    f1.write_text("alpha", encoding="utf-8")
+    f2.write_text("beta", encoding="utf-8")
+
+    missing = tmp_path / "does_not_exist.root"
+
+    hashed_calls: list[Path] = []
+    real_sha256 = sha256_file
+
+    def spy_sha256(path: Path) -> str:
+        hashed_calls.append(path)
+        return real_sha256(path)
+
+    monkeypatch.setattr("orchestrator.telemetry.sha256_file", spy_sha256)
+
+    uri_root = "root://eospublic.cern.ch//eos/opendata/cms/z_mumu.root"
+    uri_s3 = "s3://hep-bucket/run3/events.parquet"
+    glob_match = str(data_dir / "**" / "*.txt")
+    glob_empty = str(tmp_path / "*.missing_ext")
+
+    res = hash_paths(
+        [small, large, data_dir, glob_match, glob_empty, uri_root, uri_s3, missing],
+        base_dir=tmp_path,
+        max_full_hash_bytes=100,
+    )
+    assert hashed_calls == [small]
+    assert len(res["small.json"]) == 64
+    assert res["large.bin"].startswith("stat:size=256:mtime_ns=")
+    assert res["ntuples"].startswith("dir:files=2:total_bytes=9:manifest=")
+    assert res[glob_match].startswith("glob:files=2:total_bytes=9:manifest=")
+    assert res[glob_empty] == "glob:empty"
+    assert res[uri_root] == "uri:root"
+    assert res[uri_s3] == "uri:s3"
+    assert "does_not_exist.root" not in res
+
+    # Directory fingerprint changes when a contained file changes
+    f2.write_text("beta-updated", encoding="utf-8")
+    res2 = hash_paths([data_dir, missing], base_dir=tmp_path, record_missing=True)
+    assert res2["ntuples"] != res["ntuples"]
+    assert res2["does_not_exist.root"] == "missing"

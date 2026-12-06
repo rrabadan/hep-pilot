@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
@@ -278,6 +279,15 @@ class TranscriptLogger:
             return path
 
 
+DEFAULT_MAX_FULL_HASH_BYTES: int = 64 * 1024 * 1024
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def is_remote_uri(target: str | Path) -> bool:
+    """Return True if `target` is a string with a URI scheme (e.g., `root://`, `s3://`)."""
+    return isinstance(target, str) and bool(_URI_SCHEME_RE.match(target.strip()))
+
+
 def sha256_file(path: Path) -> str:
     """Compute SHA-256 hex digest of a file."""
     h = hashlib.sha256()
@@ -287,13 +297,74 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def hash_paths(paths: list[Path], base_dir: Path | None = None) -> dict[str, str]:
-    """Compute relative-keyed SHA-256 hashes for existing files."""
+def fingerprint_file(
+    path: Path, *, max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES
+) -> str:
+    """Return SHA-256 for small files or fast `stat` fingerprint above `max_full_hash_bytes`."""
+    st = path.stat()
+    if st.st_size <= max_full_hash_bytes:
+        return sha256_file(path)
+    return f"stat:size={st.st_size}:mtime_ns={st.st_mtime_ns}"
+
+
+def _fingerprint_file_set(entries: list[tuple[str, os.stat_result]], prefix: str) -> str:
+    """Summarize a sorted collection of `(relative_path, stat_result)` entries deterministically."""
+    h = hashlib.sha256()
+    total_bytes = 0
+    for rel, st in sorted(entries, key=lambda item: item[0]):
+        total_bytes += st.st_size
+        h.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+    return f"{prefix}:files={len(entries)}:total_bytes={total_bytes}:manifest={h.hexdigest()[:16]}"
+
+
+def hash_paths(
+    paths: Sequence[str | Path],
+    base_dir: Path | None = None,
+    *,
+    max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES,
+    record_missing: bool = False,
+) -> dict[str, str]:
+    """Compute fingerprints for files, directories, glob patterns, and remote URIs."""
     hashes: dict[str, str] = {}
-    for p in paths:
+    for raw in paths:
+        if isinstance(raw, str) and is_remote_uri(raw):
+            key = raw.strip()
+            scheme = key.split("://", 1)[0].lower()
+            hashes[key] = f"uri:{scheme}"
+            continue
+
+        if isinstance(raw, str) and glob.has_magic(raw):
+            matched: list[tuple[str, os.stat_result]] = []
+            for m in sorted(glob.glob(raw, recursive=True)):
+                mp = Path(m)
+                if mp.is_file():
+                    try:
+                        matched.append((m, mp.stat()))
+                    except OSError:
+                        continue
+            hashes[raw] = _fingerprint_file_set(matched, "glob") if matched else "glob:empty"
+            continue
+
+        p = Path(raw)
+        key = str(p.relative_to(base_dir)) if base_dir and p.is_relative_to(base_dir) else str(p)
         if p.is_file():
-            key = (
-        str(p.relative_to(base_dir)) if base_dir and p.is_relative_to(base_dir) else str(p)
-    )
-            hashes[key] = sha256_file(p)
+            hashes[key] = fingerprint_file(p, max_full_hash_bytes=max_full_hash_bytes)
+        elif p.is_dir():
+            entries: list[tuple[str, os.stat_result]] = []
+            for root, dirs, files in os.walk(p):
+                dirs.sort()
+                files.sort()
+                root_path = Path(root)
+                for fname in files:
+                    fpath = root_path / fname
+                    if not fpath.is_file():
+                        continue
+                    try:
+                        st = fpath.stat()
+                    except OSError:
+                        continue
+                    entries.append((fpath.relative_to(p).as_posix(), st))
+            hashes[key] = _fingerprint_file_set(entries, "dir")
+        elif record_missing:
+            hashes[key] = "missing"
     return hashes

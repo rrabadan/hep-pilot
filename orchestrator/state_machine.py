@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import base64
+import glob
 import json
 import shutil
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,11 +52,13 @@ from orchestrator.schemas import (
     save_indexed_references,
 )
 from orchestrator.telemetry import (
+    DEFAULT_MAX_FULL_HASH_BYTES,
     DecisionLogger,
     ProvenanceLogger,
     TelemetryManager,
     TranscriptLogger,
     hash_paths,
+    is_remote_uri,
     sha256_file,
 )
 
@@ -120,12 +123,56 @@ def resolve_mcps_for_role(
     )
 
 
+DEFAULT_WORKSPACE_GITIGNORE = "\n".join(
+    [
+        "# HEP binary datasets & serialization formats",
+        "*.root",
+        "*.parquet",
+        "*.h5",
+        "*.hdf5",
+        "*.pkl",
+        "*.pickle",
+        "*.npz",
+        "*.npy",
+        "*.feather",
+        "*.arrow",
+        "*.hepmc",
+        "*.lhe",
+        "",
+        "# Orchestrator transient/runtime state",
+        ".invalidated/",
+        "logs/",
+        ".gemini/settings.json",
+        "",
+        "# Python caches",
+        "__pycache__/",
+        "*.py[cod]",
+        ".pytest_cache/",
+        "",
+    ]
+)
+
+
 class GitProvenanceManager:
     """Manages per-analysis git repository commits and provenance.jsonl records."""
 
-    def __init__(self, workspace_dir: Path, logger: ProvenanceLogger) -> None:
+    def __init__(
+        self,
+        workspace_dir: Path,
+        logger: ProvenanceLogger,
+        *,
+        max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES,
+    ) -> None:
         self.workspace_dir = workspace_dir
         self.logger = logger
+        self.max_full_hash_bytes = max_full_hash_bytes
+        self._cached_data_key: tuple[str, ...] | None = None
+        self._cached_data_hashes: dict[str, str] = {}
+
+    def invalidate_data_cache(self) -> None:
+        """Clear cached dataset provenance fingerprints."""
+        self._cached_data_key = None
+        self._cached_data_hashes = {}
 
     def ensure_repo(self) -> None:
         if not (self.workspace_dir / ".git").exists():
@@ -135,6 +182,9 @@ class GitProvenanceManager:
                 text=True,
                 check=True,
             )
+        gitignore = self.workspace_dir / ".gitignore"
+        if not gitignore.exists():
+            gitignore.write_text(DEFAULT_WORKSPACE_GITIGNORE, encoding="utf-8")
         # Keep raw agent transcripts (may echo secrets) out of provenance commits.
         exclude = self.workspace_dir / ".git" / "info" / "exclude"
         try:
@@ -154,7 +204,7 @@ class GitProvenanceManager:
         node_id: str,
         message: str,
         artifact_paths: list[Path],
-        data_paths: list[Path] | None,
+        data_paths: Sequence[str | Path] | None,
         command: str,
         status: str,
     ) -> str:
@@ -196,11 +246,25 @@ class GitProvenanceManager:
         )
         commit_sha = head.stdout.strip() if head.returncode == 0 else "uncommitted"
 
+        resolved_data = list(data_paths or [])
+        cache_key = tuple(str(p) for p in resolved_data)
+        if self._cached_data_key != cache_key:
+            self._cached_data_hashes = hash_paths(
+                resolved_data,
+                max_full_hash_bytes=self.max_full_hash_bytes,
+                record_missing=True,
+            )
+            self._cached_data_key = cache_key
+
         entry = ProvenanceEntry(
             node_id=node_id,
             git_commit=commit_sha,
-            data_hashes=hash_paths(data_paths or []),
-            artifact_hashes=hash_paths(artifact_paths, base_dir=self.workspace_dir),
+            data_hashes=dict(self._cached_data_hashes),
+            artifact_hashes=hash_paths(
+                artifact_paths,
+                base_dir=self.workspace_dir,
+                max_full_hash_bytes=self.max_full_hash_bytes,
+            ),
             command=command,
             status=status,
         )
@@ -227,6 +291,7 @@ class OrchestratorEngine:
         benchmark_defect: bool = False,
         command_str: str = "hep-pilot run",
         progress_callback: Callable[[str], None] | None = None,
+        max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES,
     ) -> None:
         self.repo_root = repo_root
         self.workspace_dir = workspace_dir
@@ -244,7 +309,9 @@ class OrchestratorEngine:
         self.telemetry = TelemetryManager(self.workspace_dir)
         self.decision_logger = DecisionLogger(self.workspace_dir)
         self.provenance = GitProvenanceManager(
-            self.workspace_dir, ProvenanceLogger(self.workspace_dir)
+            self.workspace_dir,
+            ProvenanceLogger(self.workspace_dir),
+            max_full_hash_bytes=max_full_hash_bytes,
         )
         self.transcript_logger = TranscriptLogger(self.workspace_dir)
         self.decision_gate = decision_gate or DecisionGate(
@@ -255,7 +322,22 @@ class OrchestratorEngine:
         self._progress_lock = threading.Lock()
         self.total_cost_usd: float = 0.0
         self._cost_lock = threading.Lock()
-        self._data_paths: list[Path] = []
+        self._data_paths: list[str | Path] = []
+
+    def _register_data_target(self, raw: str) -> None:
+        cleaned = raw.strip()
+        if not cleaned:
+            return
+        if is_remote_uri(cleaned):
+            target: str | Path = cleaned
+        elif glob.has_magic(cleaned):
+            target = cleaned if Path(cleaned).is_absolute() else str(self.repo_root / cleaned)
+        else:
+            p = Path(cleaned)
+            target = p if p.is_absolute() else (self.repo_root / p)
+        if target not in self._data_paths:
+            self._data_paths.append(target)
+            self.provenance.invalidate_data_cache()
 
     def _total_cost_snapshot(self) -> float:
         with self._cost_lock:
@@ -509,9 +591,7 @@ class OrchestratorEngine:
         written.append(input_path)
 
         for ds in analysis_input.datasets:
-            p = Path(ds.path)
-            resolved = p if p.is_absolute() else (self.repo_root / p)
-            self._data_paths.append(resolved)
+            self._register_data_target(ds.path)
 
         tagged_refs: list[tuple[str, ReferenceDocument]] = [
             ("core", r) for r in analysis_input.references.core
@@ -671,9 +751,7 @@ class OrchestratorEngine:
         req_path = self.workspace_dir / "RESEARCH_REQUESTS.yaml"
         requests = load_research_requests(req_path)
         for p in requests.data_profile_request.data_paths:
-            dp = Path(p)
-            if dp not in self._data_paths:
-                self._data_paths.append(dp)
+            self._register_data_target(p)
 
         self.decision_logger.log(
             DecisionLogEntry(
