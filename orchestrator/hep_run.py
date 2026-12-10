@@ -1,6 +1,6 @@
 """`hep-run` / `hep-env`: the implementer's sanctioned execution path inside the workspace.
 
-`hep-run <cmd...>` runs a command in the analysis environment (`<workspace>/env/`) with a
+`hep-run <cmd...>` runs a command in the analysis environment (at the workspace root) with a
 timeout, inside the node's phase directory, and appends an audit record to
 `phases/<node>/commands.jsonl`. `hep-env add <pkg...>` evolves the environment (updating its
 lock file). Context comes from variables the orchestrator sets for each agent turn:
