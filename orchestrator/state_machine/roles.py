@@ -20,32 +20,32 @@ ROLE_CAPABILITIES: dict[str, dict[str, Any]] = {
     "lead_architect": {
         "categories": [],
         "max_access": "read_only",
-        "skills": [],
+        "skills": ["research-planning", "analysis-strategy", "final-report"],
     },
     "sub_literature_scout": {
         "categories": ["knowledgebase"],
         "max_access": "read_only",
-        "skills": ["literature-synthesis"],
+        "skills": ["literature-synthesis", "final-report"],
     },
     "sub_code_archaeologist": {
         "categories": ["code_archaeology"],
         "max_access": "read_only",
-        "skills": ["repo-reverse-engineer"],
+        "skills": ["repo-reverse-engineer", "final-report"],
     },
     "sub_data_profiler": {
         "categories": ["compute"],
         "max_access": "read_only",
-        "skills": [],
+        "skills": ["final-report"],
     },
     "implementer": {
         "categories": ["compute"],
         "max_access": "read_write",
-        "skills": ["hep-stat-validation"],
+        "skills": ["hep-stat-validation", "final-report"],
     },
     "adversarial_reviewer": {
         "categories": ["knowledgebase", "code_archaeology"],
         "max_access": "read_only",
-        "skills": ["plot-inspection"],
+        "skills": ["plot-inspection", "final-report"],
     },
 }
 

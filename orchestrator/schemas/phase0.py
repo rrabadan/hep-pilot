@@ -207,6 +207,8 @@ class ResearchRequests(BaseModel):
     code_archaeology_queries: list[CodeArchaeologyQuery] = Field(default_factory=list)
     data_profile_request: DataProfileRequest = Field(default_factory=DataProfileRequest)
     missing_sources: list[MissingSource] = Field(default_factory=list)
+    # Architect's own expectations; NOT given to scouts (keeps their queries neutral).
+    architect_priors: list[str] = Field(default_factory=list)
 
 
 _PLAIN_SCALAR_LINE = re.compile(r"^(\s*(?:-\s+)?[A-Za-z_][\w-]*:\s+)([^\s\"'\[{|>&*!%@`#].*)$")

@@ -522,7 +522,8 @@ def test_cross_phase_context_handoffs(tmp_path: Path) -> None:
     def arch_handler(role_prompt, ctx, skills, mcps):
         if ctx.pass_name == "pass1":
             (ws / "RESEARCH_REQUESTS.yaml").write_text(
-                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n",
+                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n"
+                "data_profile_request:\n  data_paths: [data.root]\n",
                 encoding="utf-8",
             )
             return AgentResult(success=True, summary="p1")
@@ -634,7 +635,8 @@ def test_transcripts_and_live_progress_logging(tmp_path: Path) -> None:
     def arch_handler(role_prompt, ctx, skills, mcps):
         if ctx.pass_name == "pass1":
             (ws / "RESEARCH_REQUESTS.yaml").write_text(
-                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n",
+                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n"
+                "data_profile_request:\n  data_paths: [data.root]\n",
                 encoding="utf-8",
             )
             return AgentResult(success=True, summary="p1", input_tokens=50, output_tokens=20)
@@ -936,3 +938,51 @@ def test_library_catalog_and_missing_sources_are_written(tmp_path: Path) -> None
     )
     engine._write_missing_sources(reqs)
     assert "PDG 2024" in (tmp_path / "ws" / "MISSING_SOURCES.md").read_text(encoding="utf-8")
+
+
+def test_role_skills_exist_on_disk_and_architect_has_planning_skill() -> None:
+    from pathlib import Path
+
+    from orchestrator.state_machine import ROLE_CAPABILITIES
+
+    root = Path(__file__).resolve().parents[1]
+    for role, caps in ROLE_CAPABILITIES.items():
+        assert "final-report" in caps["skills"], role
+        for name in caps["skills"]:
+            assert (root / "skills" / name / "SKILL.md").is_file(), (role, name)
+    assert "research-planning" in ROLE_CAPABILITIES["lead_architect"]["skills"]
+
+
+def test_data_profiler_is_skipped_when_no_data_paths_requested(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    profiler_calls: list[str] = []
+
+    def arch_handler(role_prompt, ctx, skills, mcps):
+        (ws / "RESEARCH_REQUESTS.yaml").write_text(
+            "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n"
+            "data_profile_request:\n  notes: no dataset yet\n",
+            encoding="utf-8",
+        )
+        return AgentResult(success=True, summary="p1")
+
+    def dp_handler(role_prompt, ctx, skills, mcps):
+        profiler_calls.append(ctx.node_id)
+        return AgentResult(success=True, summary="should not run")
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={"lead_architect": arch_handler, "sub_data_profiler": dp_handler},
+    )
+    assert engine.run(goal="g", stop_after="fanout") is None
+    assert profiler_calls == []
+    profile = (ws / "DATA_PROFILE.md").read_text(encoding="utf-8")
+    assert profile.startswith("Status: BLOCKED —")
+    assert "no dataset yet" in profile
+    assert not list((ws / "logs").glob("*data_profile*"))

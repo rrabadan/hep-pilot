@@ -15,6 +15,7 @@ from orchestrator.harness_adapter import (
     WorkspaceContext,
 )
 from orchestrator.mcp_client import McpToolClient
+from orchestrator.repo_state import RepoState, capture_repo_state, resolve_local_repo
 from orchestrator.schemas import (
     AnalysisInput,
     DecisionLogEntry,
@@ -54,6 +55,35 @@ class Phase0Mixin:
                 return name, srv
         return None
 
+    def _record_repo_states(self, analysis_input: AnalysisInput) -> None:
+        """Snapshot commit/branch/dirty state of local reference repos (logged, not a new file)."""
+        self._repo_states: dict[str, RepoState] = {}
+        for repo in analysis_input.reference_repos:
+            if repo.provider != "local":
+                continue
+            path = resolve_local_repo(repo.url, self.repo_root)
+            state = capture_repo_state(path, repo.ref)
+            self._repo_states[str(path)] = state
+            for warning in state.warnings():
+                self._emit_progress(f"Phase 0 pre-flight: repo {path.name}: {warning}")
+        for state in self._repo_states.values():
+            summary = f"{Path(state.path).name}: {state.summary()}"
+            self._emit_progress(f"Phase 0 pre-flight: repo {summary}")
+            self.decision_logger.log(
+                DecisionLogEntry(
+                    node_id="phase0_repo_state",
+                    agent_role="orchestrator",
+                    proposal=summary,
+                    citations=[state.commit] if state.commit else [],
+                )
+            )
+
+    def _repo_state_for(self, repo_url: str | None) -> RepoState | None:
+        if not repo_url:
+            return None
+        states: dict[str, RepoState] = getattr(self, "_repo_states", {})
+        return states.get(str(resolve_local_repo(repo_url, self.repo_root)))
+
     def _resolve_local_ref_path(self, source: str) -> Path | None:
         p = Path(source).expanduser()
         if p.is_file():
@@ -85,6 +115,8 @@ class Phase0Mixin:
 
         for ds in analysis_input.datasets:
             self._register_data_target(ds.path)
+
+        self._record_repo_states(analysis_input)
 
         tagged_refs: list[tuple[str, ReferenceDocument]] = [
             ("core", r) for r in analysis_input.references.core
@@ -315,6 +347,16 @@ class Phase0Mixin:
         )
         return dest
 
+    def _write_empty_data_profile(self, notes: str) -> None:
+        body = (
+            "Status: BLOCKED — no dataset paths were declared, so nothing was profiled.\n\n"
+            "Branch names, event counts and the software stack are unknown. Every item that "
+            "depends on them stays `TBD(data)` until a dataset is provided.\n"
+        )
+        if notes.strip():
+            body += f"\nArchitect's notes on the data request:\n\n{notes.strip()}\n"
+        (self.workspace_dir / "DATA_PROFILE.md").write_text(body, encoding="utf-8")
+
     def _write_blockers(self, blockers: list[str]) -> None:
         text = "# PHASE0_BLOCKERS\n\nPhase 0 stopped before synthesis. Fix these, then re-run:\n\n"
         text += "\n".join(f"- {b}" for b in blockers) + "\n"
@@ -390,6 +432,9 @@ class Phase0Mixin:
             )
         for cq in requests.code_archaeology_queries:
             repo_suffix = f", repo={cq.repo_url}@{cq.ref or 'main'}" if cq.repo_url else ""
+            repo_state = self._repo_state_for(cq.repo_url)
+            if repo_state is not None:
+                repo_suffix += f", repo_state=[{repo_state.summary()}]"
             tasks.append(
                 (
                     "sub_code_archaeologist",
@@ -413,23 +458,29 @@ class Phase0Mixin:
                     ),
                 )
             )
-        tasks.append(
-            (
-                "sub_data_profiler",
-                WorkspaceContext(
-                    goal=goal,
-                    workspace_dir=self.workspace_dir,
-                    repo_root=self.repo_root,
-                    role_name="sub_data_profiler",
-                    node_id="phase0_data_profile",
-                    task_prompt=(
-                        f"Inspect paths={requests.data_profile_request.data_paths}, "
-                        f"trees={requests.data_profile_request.expected_trees}."
+        if requests.data_profile_request.data_paths:
+            tasks.append(
+                (
+                    "sub_data_profiler",
+                    WorkspaceContext(
+                        goal=goal,
+                        workspace_dir=self.workspace_dir,
+                        repo_root=self.repo_root,
+                        role_name="sub_data_profiler",
+                        node_id="phase0_data_profile",
+                        task_prompt=(
+                            f"Inspect paths={requests.data_profile_request.data_paths}, "
+                            f"trees={requests.data_profile_request.expected_trees}."
+                        ),
+                        metadata={"data_paths": requests.data_profile_request.data_paths},
                     ),
-                    metadata={"data_paths": requests.data_profile_request.data_paths},
-                ),
+                )
             )
-        )
+        else:
+            # Nothing to inspect: do not spend a turn, and do not let the profiler
+            # go looking for data on its own (it has local execution, no sandbox).
+            self._write_empty_data_profile(requests.data_profile_request.notes)
+            self._emit_progress("Phase 0: no data paths requested; skipping the data profiler")
 
         max_workers = max(1, self.thresholds_config.guardrails.max_parallel_subagents)
         self._emit_progress(

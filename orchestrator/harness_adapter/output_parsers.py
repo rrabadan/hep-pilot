@@ -28,7 +28,7 @@ def _parse_claude_json_output(
     except json.JSONDecodeError:
         return AgentResult(
             success=True,
-            summary=stdout.strip()[:500] or "Completed",
+            summary=stdout.strip() or "Completed",
             duration_seconds=duration,
             raw_output=stdout,
             metadata={"usage_source": "raw_text_fallback"},
@@ -36,7 +36,7 @@ def _parse_claude_json_output(
     if not isinstance(payload, dict):
         return AgentResult(
             success=True,
-            summary=stdout.strip()[:500] or "Completed",
+            summary=stdout.strip() or "Completed",
             duration_seconds=duration,
             raw_output=stdout,
             metadata={"usage_source": "raw_text_fallback"},
@@ -50,7 +50,7 @@ def _parse_claude_json_output(
     is_error = bool(payload.get("is_error", False))
     return AgentResult(
         success=not is_error,
-        summary=text[:500] or "Completed",
+        summary=text or "Completed",
         input_tokens=in_tok,
         output_tokens=out_tok,
         cost_usd=cost,
@@ -73,10 +73,7 @@ def _extract_usage_from_dict(payload: dict[str, Any]) -> tuple[int, int, float |
             usage.get("input_tokens") or usage.get("prompt_tokens") or usage.get("input") or 0
         )
         out_tok = int(
-            usage.get("output_tokens")
-            or usage.get("completion_tokens")
-            or usage.get("output")
-            or 0
+            usage.get("output_tokens") or usage.get("completion_tokens") or usage.get("output") or 0
         )
         found_usage = True
     elif isinstance(payload.get("stats"), dict) and isinstance(
@@ -95,9 +92,7 @@ def _extract_usage_from_dict(payload: dict[str, Any]) -> tuple[int, int, float |
     elif isinstance(payload.get("usageMetadata"), dict):
         um = payload["usageMetadata"]
         in_tok = int(um.get("promptTokenCount") or 0)
-        out_tok = int(um.get("candidatesTokenCount") or 0) + int(
-            um.get("thoughtsTokenCount") or 0
-        )
+        out_tok = int(um.get("candidatesTokenCount") or 0) + int(um.get("thoughtsTokenCount") or 0)
         found_usage = True
 
     explicit_cost: float | None = None
@@ -149,7 +144,7 @@ def _parse_generic_cli_output(
     if output_format == "text":
         return AgentResult(
             success=True,
-            summary=stdout.strip()[:500] or "Completed",
+            summary=stdout.strip() or "Completed",
             input_tokens=est_in,
             output_tokens=est_out,
             cost_usd=cost_fn(est_in, est_out),
@@ -164,7 +159,7 @@ def _parse_generic_cli_output(
         except json.JSONDecodeError:
             return AgentResult(
                 success=True,
-                summary=stdout.strip()[:500] or "Completed",
+                summary=stdout.strip() or "Completed",
                 input_tokens=est_in,
                 output_tokens=est_out,
                 cost_usd=cost_fn(est_in, est_out),
@@ -175,7 +170,7 @@ def _parse_generic_cli_output(
         if not isinstance(payload, dict):
             return AgentResult(
                 success=True,
-                summary=stdout.strip()[:500] or "Completed",
+                summary=stdout.strip() or "Completed",
                 input_tokens=est_in,
                 output_tokens=est_out,
                 cost_usd=cost_fn(est_in, est_out),
@@ -199,7 +194,7 @@ def _parse_generic_cli_output(
             usage_source = "estimated_chars"
         return AgentResult(
             success=not is_error,
-            summary=text[:500] or "Completed",
+            summary=text or "Completed",
             input_tokens=in_tok,
             output_tokens=out_tok,
             cost_usd=cost,
@@ -225,7 +220,7 @@ def _parse_generic_cli_output(
     if not events:
         return AgentResult(
             success=True,
-            summary=stdout.strip()[:500] or "Completed",
+            summary=stdout.strip() or "Completed",
             input_tokens=est_in,
             output_tokens=est_out,
             cost_usd=cost_fn(est_in, est_out),
@@ -285,7 +280,7 @@ def _parse_generic_cli_output(
     summary_text = latest_text or (last_error or stdout.strip())
     return AgentResult(
         success=not is_error,
-        summary=summary_text[:500] or "Completed",
+        summary=summary_text or "Completed",
         input_tokens=final_in,
         output_tokens=final_out,
         cost_usd=final_cost,

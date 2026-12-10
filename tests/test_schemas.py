@@ -301,3 +301,11 @@ def test_analysis_input_novel_channel_flag_defaults_false() -> None:
 
     assert AnalysisInput(goal="g").novel_channel is False
     assert AnalysisInput(goal="g", novel_channel=True).novel_channel is True
+
+
+def test_research_requests_architect_priors_default_and_roundtrip(tmp_path) -> None:
+    from orchestrator.schemas import ResearchRequests
+
+    assert ResearchRequests(goal="g").architect_priors == []
+    rr = ResearchRequests(goal="g", architect_priors=["ratio ~0.5 [expert-prior: verify]"])
+    assert rr.architect_priors == ["ratio ~0.5 [expert-prior: verify]"]

@@ -17,6 +17,19 @@
       ],
       "ingest_tool": "ingest_documents",
       "description": "TreeRef (PageIndex) literature store in ../treeref. request_indexing, ingest_documents and reload_library are deliberately NOT read-only tools."
+    },
+    "pdg": {
+      "category": "custom",
+      "access": "read_only",
+      "transport": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "/home/rrabadan/work/private/pdg-mcp",
+        "pdg-mcp"
+      ],
+      "description": "PDG Review of Particle Physics (../pdg-mcp): offline constants, branching fractions, measurements. Bound only to lead_architect via mcp_servers."
     }
   }
 }
