@@ -140,7 +140,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
         repo_resolved = workspace_context.repo_root.resolve()
         ws_resolved = workspace_context.workspace_dir.resolve()
         add_dirs = [repo_resolved] if repo_resolved != ws_resolved else []
-        for extra in self.config.add_dirs:
+        extras = [*self.config.add_dirs, *workspace_context.metadata.get("data_dirs", [])]
+        for extra in extras:
             resolved = Path(extra).expanduser().resolve()
             if resolved not in add_dirs and resolved != ws_resolved:
                 add_dirs.append(resolved)

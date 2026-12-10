@@ -7,6 +7,7 @@ need from it, so their dependencies are declared in one place instead of implied
 from __future__ import annotations
 
 import glob
+import itertools
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -137,6 +138,22 @@ class RunContext:
             raise RuntimeError(f"Guardrail exceeded: total cost ${total:.4f} > limit ${limit:.4f}")
 
     # -- data targets (hashed into provenance) ----------------------------------------------
+    def data_dirs(self) -> list[Path]:
+        """Local folders holding the registered data targets (for agents' readable dirs)."""
+        dirs: list[Path] = []
+        for target in self.data_paths:
+            if isinstance(target, str):
+                if is_remote_uri(target):
+                    continue
+                parts = Path(target).parts  # a glob: keep its literal leading folders
+                literal = list(itertools.takewhile(lambda x: not glob.has_magic(x), parts))
+                path = Path(*literal) if literal else None
+            else:
+                path = target if target.is_dir() else target.parent
+            if path is not None and path.is_dir() and path not in dirs:
+                dirs.append(path)
+        return dirs
+
     def register_data_target(self, raw: str) -> None:
         cleaned = raw.strip()
         if not cleaned:
