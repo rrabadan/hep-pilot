@@ -26,7 +26,7 @@
       "args": [
         "run",
         "--directory",
-        "/home/rrabadan/work/private/pdg-mcp",
+        "/ABS/PATH/TO/pdg-mcp",
         "pdg-mcp"
       ],
       "description": "PDG Review of Particle Physics (../pdg-mcp): offline constants, branching fractions, measurements. Bound only to lead_architect via mcp_servers."

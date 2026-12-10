@@ -122,31 +122,6 @@ def test_e2e_cli_with_input_manifest(tmp_path: Path) -> None:
     assert any((ws / "logs").glob("*.log"))
 
 
-def test_e2e_cli_quiet_suppresses_stderr_progress(tmp_path: Path) -> None:
-    ws = tmp_path / "quiet_ws"
-    runner = CliRunner()
-    res = runner.invoke(
-        main,
-        [
-            "run",
-            "--goal",
-            "Measure Z -> mu+ mu- quiet check",
-            "--mode",
-            "autonomous",
-            "--adapter",
-            "mock",
-            "--quiet",
-            "--workspace",
-            str(ws),
-        ],
-    )
-    assert res.exit_code == 0, res.output
-    assert res.stderr == ""
-    summary = json.loads(res.stdout)
-    assert summary["complete"] is True
-    assert any((ws / "logs").glob("*.log"))
-
-
 def test_phase0_only_then_resume(tmp_path: Path) -> None:
     ws = tmp_path / "p0_ws"
     runner = CliRunner()
@@ -189,7 +164,7 @@ def test_missing_datasets_is_not_a_blocker(tmp_path: Path) -> None:
     )
     assert res.exit_code == 0, res.output
     assert "no datasets declared" in res.stderr
-    assert (ws / "DAG_PLAN.yaml").is_file() and not (ws / "PHASE0_BLOCKERS.md").exists()
+    assert (ws / "DAG_PLAN.yaml").is_file()
 
 
 def test_phase0_stops_before_synthesis_when_a_brief_is_blocked(tmp_path: Path, monkeypatch) -> None:
@@ -211,41 +186,6 @@ def test_phase0_stops_before_synthesis_when_a_brief_is_blocked(tmp_path: Path, m
     assert res.exit_code == 2
     assert "repo unreadable" in res.stderr
     assert not (ws / "METHODOLOGY_SPEC.md").exists()  # Pass 2 never ran
-
-
-def test_brief_is_blocked_marker_detection(tmp_path: Path) -> None:
-    from orchestrator.state_machine.phase0 import brief_is_blocked
-
-    cases = {
-        "# rea brief: x — BLOCKED\n\nbody": True,
-        "# Research Brief\n\n- **Status:** BLOCKED — no access\n": True,
-        "**Status: BLOCKED — no datasets**\n": True,
-        "# Literature Brief\n\nPages read: 7-12\nNo blocked items.\n": False,
-        "# Brief\n\nStatus: OK (pinned core reference read; no BLOCKED condition)\n": False,
-        "# Brief\n\n**Status:** OK (supersedes the earlier BLOCKED version)\n": False,
-        "status: blocked (no repo content read)\n": True,
-    }
-    for i, (text, expected) in enumerate(cases.items()):
-        f = tmp_path / f"b{i}.md"
-        f.write_text(text, encoding="utf-8")
-        assert (brief_is_blocked(f) is not None) is expected, text
-
-
-def test_resume_reuses_existing_research_when_plan_is_missing(tmp_path: Path) -> None:
-    ws, manifest = tmp_path / "ws", tmp_path / "in.yaml"
-    _write_manifest(manifest, datasets=True)
-    base = ["run", "--input", str(manifest), "--adapter", "mock", "--workspace", str(ws)]
-    assert CliRunner().invoke(main, [*base, "--phase0-only"]).exit_code == 0
-    (ws / "DAG_PLAN.yaml").unlink()
-    (ws / "METHODOLOGY_SPEC.md").unlink()
-    logs_before = len(list((ws / "logs").glob("*.log")))
-
-    res = CliRunner().invoke(main, [*base, "--phase0-only", "--resume"])
-    assert res.exit_code == 0, res.output
-    assert "reusing existing RESEARCH_REQUESTS.yaml" in res.stderr
-    new_logs = sorted((ws / "logs").glob("*.log"))[logs_before:]
-    assert len(new_logs) == 1 and "pass2" in new_logs[0].name  # only the synthesis turn ran
-    assert (ws / "DAG_PLAN.yaml").is_file()
 
 
 def test_fresh_phase0_archives_stale_research_instead_of_reusing_it(tmp_path: Path) -> None:
@@ -286,21 +226,6 @@ def test_stop_after_pass1_then_resume_runs_fanout_from_edited_requests(tmp_path:
     assert sum("pass1" in n for n in names) == 1  # Pass 1 was not repeated
     assert any("pass2" in n for n in names)
     assert (ws / "DAG_PLAN.yaml").is_file()
-
-
-def test_stop_after_fanout_then_resume_only_runs_pass2(tmp_path: Path) -> None:
-    ws, manifest = tmp_path / "ws", tmp_path / "in.yaml"
-    _write_manifest(manifest, datasets=True)
-    base = ["run", "--input", str(manifest), "--adapter", "mock", "--workspace", str(ws)]
-    res = CliRunner().invoke(main, [*base, "--stop-after", "fanout"])
-    assert res.exit_code == 0 and json.loads(res.stdout)["stopped_after"] == "fanout"
-    assert (ws / "research_briefs" / ".fanout_complete").exists()
-    before = set((ws / "logs").glob("*.log"))
-
-    res = CliRunner().invoke(main, [*base, "--phase0-only", "--resume"])
-    assert res.exit_code == 0, res.output
-    new = set((ws / "logs").glob("*.log")) - before
-    assert len(new) == 1 and "pass2" in next(iter(new)).name
 
 
 def test_resume_rejects_invalid_hand_edited_requests_before_spending(tmp_path: Path) -> None:

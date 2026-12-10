@@ -187,8 +187,9 @@ def test_category_and_access_resolution_and_overrides(tmp_path: Path) -> None:
         thresholds_config=ThresholdsConfig(),
         mcp_config=cfg,
     )
-    assert set(engine._mcp_for("sub_literature_scout").keys()) == {"knowledgebase", "atlas-custom"}
-    assert engine._mcp_for("lead_architect") == {}
+    scout_mcps = engine.roles.mcp_for("sub_literature_scout")
+    assert set(scout_mcps) == {"knowledgebase", "atlas-custom"}
+    assert engine.roles.mcp_for("lead_architect") == {}
 
 
 def test_mcp_harness_dict_stripping_and_validation() -> None:

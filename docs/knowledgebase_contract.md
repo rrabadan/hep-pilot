@@ -10,7 +10,7 @@ The framework separates **read-only retrieval** (agent-driven via dynamic MCP to
 
 | Interaction | Caller | MCP Tools Used | Contract |
 | --- | --- | --- | --- |
-| **Phase 0 Pre-Flight Ingestion** | `OrchestratorEngine` (`_run_phase0_prepare`) | Single `ingest_tool` configured in `config/mcp_servers.json` (optional) | Strict JSON wire contract defined below (`IngestRequest` / `IngestResponse`) |
+| **Phase 0 Pre-Flight Ingestion** | `Phase0Runner` (`state_machine/prepare.py`, `ingest.py`) | Single `ingest_tool` configured in `config/mcp_servers.json` (optional) | Strict JSON wire contract defined below (`IngestRequest` / `IngestResponse`) |
 | **Literature Research & Review** | `sub_literature_scout`, `adversarial_reviewer` | `read_only_tools` (discovered dynamically via MCP `list_tools`) | Backend-agnostic; agents adapt to the server's tool schemas |
 
 Because Phase 0 Pre-Flight runs deterministically in Python without an LLM in the loop, any backend that opts into automatic ingestion of `ANALYSIS_INPUT.yaml` references must conform to the `ingest_tool` wire schema in Sections 3–5.
@@ -47,13 +47,13 @@ Register a `knowledgebase` server under `mcpServers` with `"category": "knowledg
 
 1. **Optional `ingest_tool`:** If `ingest_tool` is omitted or `null` (or `"enabled": false`), Phase 0 skips remote ingestion, treats every entry in `ANALYSIS_INPUT.yaml` as pre-existing (`status: "pre_indexed"`), and records resolved `doc_id`s in `workspace/INDEXED_REFERENCES.yaml`.
 2. **Orchestrator-only isolation:** `ingest_tool` **must not** appear in `read_only_tools`. Read-only research roles (`sub_literature_scout`, `adversarial_reviewer`) resolve with `max_access: "read_only"`, which restricts them to `read_only_tools`.
-3. **Transports:** `stdio`, `streamable_http`, and `sse` are all supported by both `McpToolClient` and `_run_phase0_prepare`.
+3. **Transports:** `stdio`, `streamable_http`, and `sse` are all supported by both `McpToolClient` and `state_machine/ingest.py`.
 
 ---
 
 ## 3. Request Contract (`ingest_tool` Arguments)
 
-The orchestrator calls `ingest_tool` once per Phase 0 Pre-Flight run with a single JSON object matching `IngestRequest` (`orchestrator/schemas/phase0.py`).
+The orchestrator calls `ingest_tool` once per Phase 0 Pre-Flight run (skipped when every manifest reference is already in the library catalogue) with a single JSON object matching `IngestRequest` (`orchestrator/schemas/phase0.py`).
 
 ### Input JSON Schema (Draft 2020-12)
 
@@ -163,7 +163,7 @@ The orchestrator calls `ingest_tool` once per Phase 0 Pre-Flight run with a sing
 
 ### Accepted MCP Wire Encodings
 
-The orchestrator (`McpToolClient` + `OrchestratorEngine._run_phase0_prepare`) accepts either:
+The orchestrator (`McpToolClient` + `state_machine.prepare.prepare`) accepts either:
 1. **MCP `structuredContent` dict** (recommended — returned automatically by FastMCP/MCP servers returning a JSON-serializable `dict`), or
 2. **A JSON-encoded string** inside the first MCP `TextContent` block (parsed with `json.loads` when `structuredContent` is absent).
 
@@ -254,5 +254,5 @@ The framework does **not** hardcode retrieval tool names or signatures—researc
 ## 7. Implementation References
 
 - Wire schemas: [`orchestrator/schemas/phase0.py`](../orchestrator/schemas/phase0.py) (`IngestDocumentItem`, `IngestRequest`, `IngestResultItem`, `IngestResponse`, `IndexedReference`, `IndexedReferences`)
-- Phase 0 Pre-Flight caller: [`orchestrator/state_machine/phase0.py`](../orchestrator/state_machine/phase0.py) (`Phase0Mixin._run_phase0_prepare`)
+- Phase 0 Pre-Flight caller: [`orchestrator/state_machine/ingest.py`](../orchestrator/state_machine/ingest.py) (`ingest_references`, called from `prepare`)
 - Minimal reference template: [`examples/reference_mcp_servers/pageindex_server.py`](../examples/reference_mcp_servers/pageindex_server.py)

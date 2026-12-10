@@ -1,0 +1,153 @@
+"""RunContext: the shared state and services of one orchestrator run.
+
+Collaborators (role runner, Phase 0, node runner, ...) receive this object and read what they
+need from it, so their dependencies are declared in one place instead of implied through `self`.
+"""
+
+from __future__ import annotations
+
+import glob
+import threading
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+
+from orchestrator.decision_gate import DecisionGate
+from orchestrator.harness_adapter import MockHandler
+from orchestrator.mcp_client import McpToolClient
+from orchestrator.schemas import HarnessesConfig, McpServersConfig, ThresholdsConfig
+from orchestrator.state_machine.provenance import GitProvenanceManager
+from orchestrator.telemetry import (
+    DEFAULT_MAX_FULL_HASH_BYTES,
+    DecisionLogger,
+    ProvenanceLogger,
+    TelemetryManager,
+    TranscriptLogger,
+    is_remote_uri,
+)
+
+
+def truncate_inline(text: str, limit: int = 160) -> str:
+    """First non-empty line of `text`, whitespace-collapsed and cut to `limit` characters."""
+    first = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped:
+            first = " ".join(stripped.split())
+            break
+    if not first:
+        return ""
+    if len(first) <= limit:
+        return first
+    return first[: limit - 3] + "..."
+
+
+def dedupe_existing_paths(paths: list[Path]) -> list[Path]:
+    """Existing paths only, first occurrence kept, order preserved."""
+    seen: set[Path] = set()
+    result: list[Path] = []
+    for path in paths:
+        if path.exists() and path not in seen:
+            seen.add(path)
+            result.append(path)
+    return result
+
+
+class RunContext:
+    """Configuration, loggers and mutable run state (cost, data targets) shared by a run."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        workspace_dir: Path,
+        harnesses_config: HarnessesConfig,
+        thresholds_config: ThresholdsConfig,
+        mcp_config: McpServersConfig,
+        mode: str = "autonomous",
+        override_adapter: str | None = None,
+        mock_handlers: dict[str, MockHandler] | None = None,
+        decision_gate: DecisionGate | None = None,
+        mcp_client: McpToolClient | None = None,
+        benchmark_defect: bool = False,
+        command_str: str = "hep-pilot run",
+        progress_callback: Callable[[str], None] | None = None,
+        max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES,
+    ) -> None:
+        self.repo_root = repo_root
+        self.workspace_dir = workspace_dir
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        self.harnesses_config = harnesses_config
+        self.thresholds_config = thresholds_config
+        self.mcp_config = mcp_config
+        self.mode = mode
+        self.override_adapter = override_adapter
+        self.mock_handlers = mock_handlers or {}
+        self.mcp_client = mcp_client
+        self.benchmark_defect = benchmark_defect
+        self.command_str = command_str
+
+        self.telemetry = TelemetryManager(self.workspace_dir)
+        self.decision_logger = DecisionLogger(self.workspace_dir)
+        self.provenance = GitProvenanceManager(
+            self.workspace_dir,
+            ProvenanceLogger(self.workspace_dir),
+            max_full_hash_bytes=max_full_hash_bytes,
+        )
+        self.transcript_logger = TranscriptLogger(self.workspace_dir)
+        self.decision_gate = decision_gate or DecisionGate(
+            thresholds_config.tier1, telemetry=self.telemetry
+        )
+
+        self.data_paths: list[str | Path] = []
+        self._progress_callback = progress_callback
+        self._progress_lock = threading.Lock()
+        self._cost_lock = threading.Lock()
+        self._total_cost_usd = 0.0
+
+    # -- progress ---------------------------------------------------------------------------
+    def emit_progress(self, message: str) -> None:
+        if self._progress_callback is None:
+            return
+        stamp = datetime.now(UTC).strftime("%H:%M:%SZ")
+        line = f"[{stamp}] {message}"
+        with self._progress_lock:
+            try:
+                self._progress_callback(line)
+            except Exception:
+                # Progress output is optional (e.g. BrokenPipeError on closed stderr).
+                self._progress_callback = None
+
+    # -- cost budget ------------------------------------------------------------------------
+    @property
+    def total_cost(self) -> float:
+        with self._cost_lock:
+            return self._total_cost_usd
+
+    def add_cost(self, usd: float) -> float:
+        """Add one turn's cost and return the running total."""
+        with self._cost_lock:
+            self._total_cost_usd += usd
+            return self._total_cost_usd
+
+    def check_budget(self) -> None:
+        limit = self.thresholds_config.guardrails.max_total_cost_usd
+        total = self.total_cost
+        if total > limit:
+            raise RuntimeError(f"Guardrail exceeded: total cost ${total:.4f} > limit ${limit:.4f}")
+
+    # -- data targets (hashed into provenance) ----------------------------------------------
+    def register_data_target(self, raw: str) -> None:
+        cleaned = raw.strip()
+        if not cleaned:
+            return
+        if is_remote_uri(cleaned):
+            target: str | Path = cleaned
+        elif glob.has_magic(cleaned):
+            target = cleaned if Path(cleaned).is_absolute() else str(self.repo_root / cleaned)
+        else:
+            p = Path(cleaned)
+            target = p if p.is_absolute() else (self.repo_root / p)
+        if target not in self.data_paths:
+            self.data_paths.append(target)
+            self.provenance.invalidate_data_cache()

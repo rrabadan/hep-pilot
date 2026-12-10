@@ -52,7 +52,7 @@ class RegressionMixin:
         primary = min(valid_targets, key=lambda t: topo.index(t.target_node))
         target_node = plan.get_node(primary.target_node)
         target_node.regression_count += 1
-        max_reg = self.thresholds_config.guardrails.max_regressions_per_node
+        max_reg = self.ctx.thresholds_config.guardrails.max_regressions_per_node
         if target_node.regression_count > max_reg:
             target_node.status = NodeStatus.FAILED
             save_dag_plan(plan, dag_path)
@@ -64,11 +64,11 @@ class RegressionMixin:
         # Invalidate target_node and all transitive downstream nodes (including source_node)
         affected_ids = [target_node.id, *plan.downstream_nodes(target_node.id)]
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        archive_dir = self.workspace_dir / ".invalidated" / f"{stamp}_{primary.ticket_id}"
+        archive_dir = self.ctx.workspace_dir / ".invalidated" / f"{stamp}_{primary.ticket_id}"
         archive_dir.mkdir(parents=True, exist_ok=True)
 
         for nid in affected_ids:
-            phase_dir = self.workspace_dir / "phases" / nid
+            phase_dir = self.ctx.workspace_dir / "phases" / nid
             if phase_dir.exists():
                 dest = archive_dir / nid
                 if dest.exists():
@@ -79,7 +79,7 @@ class RegressionMixin:
             n.last_error = f"Invalidated by {primary.ticket_id}: {primary.summary}"
 
         save_dag_plan(plan, dag_path)
-        self.decision_logger.log(
+        self.ctx.decision_logger.log(
             DecisionLogEntry(
                 node_id=source_node.id,
                 agent_role="adversarial_reviewer",
@@ -94,7 +94,7 @@ class RegressionMixin:
         for nid in affected_ids:
             plan.get_node(nid).status = NodeStatus.PENDING
         save_dag_plan(plan, dag_path)
-        self._emit_progress(
+        self.ctx.emit_progress(
             f"[{source_node.id}] REGRESSED -> {target_node.id} "
             f"({primary.ticket_id}; invalidated {len(affected_ids)} node(s): "
             f"{', '.join(affected_ids)})"

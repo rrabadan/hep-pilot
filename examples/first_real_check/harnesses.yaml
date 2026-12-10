@@ -28,7 +28,7 @@ roles:
     adapter: claude_code
     model: claude-haiku-5-5
     command: claude
-    add_dirs: ["/home/rrabadan/work/LHCb/RD/omegamumu"]
+    add_dirs: ["/ABS/PATH/TO/reference_repo_clone"]
     allowed_tools: ["Read", "Glob", "Grep"]
     allow_internal_subagents: false
     permission_mode: acceptEdits
@@ -63,7 +63,7 @@ roles:
     adapter: claude_code
     model: claude-sonnet-5-5
     command: claude
-    add_dirs: ["/home/rrabadan/work/LHCb/RD/omegamumu"]
+    add_dirs: ["/ABS/PATH/TO/reference_repo_clone"]
     allow_internal_subagents: true
     permission_mode: acceptEdits
     timeout_seconds: 900

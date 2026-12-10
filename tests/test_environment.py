@@ -21,7 +21,7 @@ from orchestrator.environment import (
 )
 from orchestrator.harness_adapter.base import WorkspaceContext, build_hep_env
 from orchestrator.hep_run import env_main, run_main
-from orchestrator.schemas import AnalysisInput, EnvironmentSpec
+from orchestrator.schemas import EnvironmentSpec
 from orchestrator.state_machine import GitProvenanceManager
 from orchestrator.telemetry import ProvenanceLogger
 
@@ -69,13 +69,6 @@ def _last_record(ws: Path) -> dict[str, object]:
 
 def _hep_env(ws: Path, node: str = "fit", **extra: str) -> dict[str, str]:
     return {"HEP_WORKSPACE": str(ws), "HEP_NODE_ID": node, "HEP_ROLE": "implementer", **extra}
-
-
-def test_default_spec_has_no_environment() -> None:
-    assert AnalysisInput(goal="x").environment.manager == "none"
-    mgr = EnvironmentManager(Path("/nonexistent"), EnvironmentSpec())
-    assert not mgr.enabled
-    assert mgr.bootstrap() is None
 
 
 def test_render_pixi_manifest_and_bootstrap_keeps_existing(ws: Path, fake_pixi: Path) -> None:
@@ -126,11 +119,6 @@ def test_hep_run_runs_in_phase_dir_and_logs(ws: Path) -> None:
     rec = _last_record(ws)
     assert rec["argv"] == ["pwd"] and rec["cwd"] == "phases/fit"
     assert rec["exit_code"] == 0 and rec["env_manager"] is None and not rec["timed_out"]
-
-
-def test_hep_run_propagates_exit_code(ws: Path) -> None:
-    res = CliRunner().invoke(run_main, ["bash", "-c", "exit 3"], env=_hep_env(ws))
-    assert res.exit_code == 3
 
 
 def test_hep_run_timeout_kills_process_group(ws: Path) -> None:

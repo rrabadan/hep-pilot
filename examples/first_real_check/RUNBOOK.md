@@ -8,7 +8,7 @@ Cost is capped at $6 (`thresholds.yaml`); the reviewer runs on every node.
 - A **small** dataset (one file, ~10^5 events). Not the full sample.
 
 ## 1. Fill in the kit
-Edit `analysis_input.yaml` (goal, PDF paths, repo, dataset) and the two `add_dirs` paths in `harnesses.yaml` (the run refuses to start if a path is missing or the manifest's local repo is not covered).
+Copy this directory somewhere untracked (for example `workspace/kit_local/`), then edit the copy: `analysis_input.yaml` (goal, PDF paths, repo, dataset), the two `add_dirs` paths in `harnesses.yaml`, and the `pdg-mcp` path in `mcp_servers.json` (the run refuses to start if a path is missing or the manifest's local repo is not covered).
 
 ## 2. Index the PDFs in TreeRef first (spends your Claude subscription, not the run's budget)
 ```bash
@@ -64,7 +64,7 @@ After a human gate: `--resume --approve-gate <node_id>`. Progress goes to stderr
 `uv run hep-pilot status --workspace workspace/first_real_check`.
 
 If Phase 0 finds missing inputs (any scout or archaeologist output marked `BLOCKED`; an empty `datasets:` is only a warning) it stops before synthesis,
-writes `PHASE0_BLOCKERS.md`, and exits with code 2. `--allow-blocked` overrides that.
+prints the blockers, and exits with code 2. `--allow-blocked` overrides that.
 
 ## 7. What to inspect (in order)
 1. `workspace/first_real_check/INDEXED_REFERENCES.yaml` — all references resolved, none `failed`/`refused`.

@@ -224,10 +224,7 @@ def run_cmd(
         click.echo("Phase 0 blocked: fix the following, then re-run.", err=True)
         for blocker in exc.blockers:
             click.echo(f"  - {blocker}", err=True)
-        click.echo(
-            f"Details: {workspace}/PHASE0_BLOCKERS.md (use --allow-blocked to continue anyway).",
-            err=True,
-        )
+        click.echo("Use --allow-blocked to continue anyway.", err=True)
         raise SystemExit(2) from exc
     except ValueError as exc:  # e.g. an invalid hand-edited RESEARCH_REQUESTS.yaml
         raise click.ClickException(f"Invalid Phase 0 input: {exc}") from exc

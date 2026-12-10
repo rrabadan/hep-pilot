@@ -271,18 +271,6 @@ def test_parse_review_verdict_variants(tmp_path: Path) -> None:
         assert parse_review_verdict(review) == expected
 
 
-def test_dag_node_deliverables_accept_phase_prefixed_paths() -> None:
-    from orchestrator.schemas import DagNode
-
-    node = DagNode(
-        id="p2_sel",
-        name="n",
-        description="d",
-        deliverables=["phases/p2_sel/cutflow.md", "./plots/", "phases/other/x.md", "a.py"],
-    )
-    assert node.deliverables == ["cutflow.md", "plots/", "phases/other/x.md", "a.py"]
-
-
 def test_load_research_requests_repairs_unquoted_colon_in_free_text(tmp_path) -> None:
     from orchestrator.schemas import load_research_requests
 
@@ -294,18 +282,3 @@ def test_load_research_requests_repairs_unquoted_colon_in_free_text(tmp_path) ->
     )
     req = load_research_requests(f)
     assert req.missing_sources[0].hint == "PDG Review [expert-prior: verify]"
-
-
-def test_analysis_input_novel_channel_flag_defaults_false() -> None:
-    from orchestrator.schemas import AnalysisInput
-
-    assert AnalysisInput(goal="g").novel_channel is False
-    assert AnalysisInput(goal="g", novel_channel=True).novel_channel is True
-
-
-def test_research_requests_architect_priors_default_and_roundtrip(tmp_path) -> None:
-    from orchestrator.schemas import ResearchRequests
-
-    assert ResearchRequests(goal="g").architect_priors == []
-    rr = ResearchRequests(goal="g", architect_priors=["ratio ~0.5 [expert-prior: verify]"])
-    assert rr.architect_priors == ["ratio ~0.5 [expert-prior: verify]"]

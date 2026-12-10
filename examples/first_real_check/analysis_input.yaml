@@ -1,11 +1,11 @@
 # EDIT every value marked <...>.
 analysis_name: first_real_check
 novel_channel: true   # no prior measurement or search of the signal exists (a new topic)
-goal: "Search for the B0 to Psi(2S)omega(-> pi+ pi- pi0) decay."
+goal: "<one-sentence physics goal: observable, channel, selection region>"
 
 references:
   core:
-    - source: "/home/rrabadan/Downloads/Bds2Jpsieta_omega_v0r1.pdf"
+    - source: "/ABS/PATH/TO/core_reference.pdf"
       kind: "internal_note"            # internal_note | paper
       tags: ["baseline"]
       notes: "selection, fit, systematics"
@@ -15,11 +15,11 @@ references:
 #      notes: "<what to take from it>"
 
 reference_repos:
-  - url: "/home/rrabadan/work/LHCb/RD/omegamumu"   # local clone, see RUNBOOK step 3
+  - url: "/ABS/PATH/TO/reference_repo_clone"   # local clone, see RUNBOOK step 3
     provider: "local"
-    ref: "feat/classification"
+    ref: "<branch, tag or commit>"
     focus: ["selection", "mva classification"]
-    notes: "Incomplete rep for B0 to omega(-> pi+ pi- pi0)mu+mu-"
+    notes: "<what to reuse from this repo>"
 
 environment:
   manager: pixi

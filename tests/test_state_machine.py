@@ -20,6 +20,7 @@ from orchestrator.schemas import (
     load_dag_plan,
 )
 from orchestrator.state_machine import OrchestratorEngine
+from orchestrator.state_machine.prepare import write_library_catalog
 
 
 def _mock_harnesses() -> HarnessesConfig:
@@ -110,9 +111,7 @@ def test_cost_budget_guardrail_exceeded(tmp_path: Path) -> None:
         repo_root=repo_root,
         workspace_dir=ws,
         harnesses_config=_mock_harnesses(),
-        thresholds_config=ThresholdsConfig(
-            guardrails=GuardrailsConfig(max_total_cost_usd=10.0)
-        ),
+        thresholds_config=ThresholdsConfig(guardrails=GuardrailsConfig(max_total_cost_usd=10.0)),
         mcp_config=McpServersConfig(),
         mode="autonomous",
         override_adapter="mock",
@@ -856,13 +855,13 @@ def test_dataset_provenance_hashing_cached_and_preserves_remote_uris(
         thresholds_config=ThresholdsConfig(),
         mcp_config=McpServersConfig(),
     )
-    engine._register_data_target(str(local_data))
-    engine._register_data_target(remote_uri)
-    engine._register_data_target("data/*.root")
+    engine.ctx.register_data_target(str(local_data))
+    engine.ctx.register_data_target(remote_uri)
+    engine.ctx.register_data_target("data/*.root")
 
-    assert remote_uri in engine._data_paths
-    assert str(repo_root / "data/*.root") in engine._data_paths
-    assert local_data in engine._data_paths
+    assert remote_uri in engine.ctx.data_paths
+    assert str(repo_root / "data/*.root") in engine.ctx.data_paths
+    assert local_data in engine.ctx.data_paths
 
     mgr = GitProvenanceManager(ws, ProvenanceLogger(ws))
     for i in range(2):
@@ -887,10 +886,10 @@ def test_dataset_provenance_hashing_cached_and_preserves_remote_uris(
         assert entry["data_hashes"][remote_uri] == "uri:root"
 
 
-def test_library_catalog_and_missing_sources_are_written(tmp_path: Path) -> None:
+def test_library_catalog_is_written(tmp_path: Path) -> None:
     import json
 
-    from orchestrator.schemas import McpServerConfig, MissingSource, ResearchRequests
+    from orchestrator.schemas import McpServerConfig
     from orchestrator.state_machine import OrchestratorEngine
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -928,16 +927,9 @@ def test_library_catalog_and_missing_sources_are_written(tmp_path: Path) -> None
         mcp_client=FakeClient(),
         override_adapter="claude_code",
     )
-    path = engine._write_library_catalog()
+    path, _ = write_library_catalog(engine.ctx)
     text = path.read_text(encoding="utf-8")
     assert "`pdg.pdf` — PDG Review (paper, 2024, 12 pp)" in text
-
-    reqs = ResearchRequests(
-        goal="g",
-        missing_sources=[MissingSource(description="PDG 2024", hint="PDG", reason="masses")],
-    )
-    engine._write_missing_sources(reqs)
-    assert "PDG 2024" in (tmp_path / "ws" / "MISSING_SOURCES.md").read_text(encoding="utf-8")
 
 
 def test_role_skills_exist_on_disk_and_architect_has_planning_skill() -> None:

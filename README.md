@@ -120,7 +120,7 @@ datasets:
     notes: "Target ntuple tree"
 ```
 
-During Phase 0 Pre-Flight (`_run_phase0_prepare`), the orchestrator:
+During Phase 0 Pre-Flight (`state_machine/prepare.py`), the orchestrator:
 1. Snapshots the manifest to `workspace/ANALYSIS_INPUT.yaml` for git provenance.
 2. If an enabled `knowledgebase` MCP server defines `ingest_tool` (e.g., `ingest_documents`), invokes it once before research fan-out following the formal [`docs/knowledgebase_contract.md`](docs/knowledgebase_contract.md) wire contract—passing local paths directly over `stdio`, auto-encoding local PDFs as `filename` + `content_base64` over `streamable_http`/`sse`, and passing `inspire:`/`arxiv:`/`https://` IDs/URLs directly. If no `ingest_tool` is configured, all references are assumed to exist in the knowledgebase already.
 3. Writes resolved `doc_id`s, statuses, and local SHA-256 hashes to `workspace/INDEXED_REFERENCES.yaml`, and passes both `ANALYSIS_INPUT.yaml` and `INDEXED_REFERENCES.yaml` to `Lead Architect Pass 1` so read-only sub-agents query only verified targets.
@@ -137,7 +137,7 @@ environment:
   pypi_dependencies: ["uproot>=5"]
 ```
 
-Phase 0 pre-flight creates the standard project files at the workspace root (`pixi.toml` + `pixi.lock` + `.pixi/`, or `pyproject.toml` + `uv.lock` + `.venv/`) and installs them, so `cd <workspace> && pixi shell` works by hand; an existing manifest is never overwritten, so `--resume` keeps packages agents added. The workspace is its own git repo: the manifest and lock are committed, the materialized `.pixi/` or `.venv/` is not, and each `provenance.jsonl` entry records `env_lock_hash`.
+When the DAG starts (not during Phase 0 planning), the orchestrator creates the standard project files at the workspace root (`pixi.toml` + `pixi.lock` + `.pixi/`, or `pyproject.toml` + `uv.lock` + `.venv/`) and installs them, so `cd <workspace> && pixi shell` works by hand; an existing manifest is never overwritten, so `--resume` keeps packages agents added. The workspace is its own git repo: the manifest and lock are committed, the materialized `.pixi/` or `.venv/` is not, and each `provenance.jsonl` entry records `env_lock_hash`.
 
 Agents use two wrappers (the orchestrator puts them on `PATH` and sets `HEP_WORKSPACE`, `HEP_NODE_ID`, `HEP_ROLE`, `HEP_MAX_COMMAND_SECONDS`):
 
