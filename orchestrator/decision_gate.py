@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from orchestrator.blocked import brief_is_blocked
 from orchestrator.harness_adapter import AgentResult
 from orchestrator.schemas import DagNode, Tier1Config
 from orchestrator.telemetry import TelemetryManager
@@ -107,6 +108,16 @@ class HeuristicDecisionEvaluator(BaseDecisionEvaluator):
             score -= min(0.30, 0.15 * len(empty))
             findings.append(f"Empty deliverables: {', '.join(empty)}")
 
+        # 1b. A deliverable that declares itself BLOCKED is not a completed deliverable
+        blocked = [
+            f"{rel} ({marker})"
+            for rel in node.deliverables
+            if (marker := brief_is_blocked(phase_dir / rel)) is not None
+        ]
+        if blocked:
+            score = min(score, 0.30)
+            findings.append(f"Deliverable marked BLOCKED: {', '.join(blocked)}")
+
         # 2. Smoke test verification
         smoke_log = phase_dir / "smoke_test.log"
         if not smoke_log.exists() and not agent_result.metadata.get("smoke_test_passed", False):
@@ -151,11 +162,7 @@ class HeuristicDecisionEvaluator(BaseDecisionEvaluator):
                 findings.append(f"Plot missing or empty: {p.name}")
 
         confidence = max(0.0, min(1.0, round(score, 4)))
-        rationale = (
-            "All Tier-1 rubric checks passed."
-            if not findings
-            else "; ".join(findings)
-        )
+        rationale = "All Tier-1 rubric checks passed." if not findings else "; ".join(findings)
         return confidence, rationale, findings, 350, 80
 
 
@@ -175,13 +182,11 @@ class GeminiDecisionEvaluator(BaseDecisionEvaluator):
         methodology_excerpt: str,
         plot_paths: list[Path],
     ) -> dict[str, Any]:
-        deliverable_status = {
-            rel: (phase_dir / rel).exists() for rel in node.deliverables
-        }
+        deliverable_status = {rel: (phase_dir / rel).exists() for rel in node.deliverables}
         prompt_text = (
             "You are a calibrated HEP Tier-1 Decision Gate evaluator.\n"
             "Score the node deliverables from 0.0 to 1.0 against METHODOLOGY_SPEC.\n"
-            'Return strict JSON: '
+            "Return strict JSON: "
             '{"confidence": float, "rationale": str, "findings": [str]}.\n\n'
             f"Node ID: {node.id}\n"
             f"Node Description: {node.description}\n"

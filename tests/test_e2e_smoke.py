@@ -29,13 +29,13 @@ def test_e2e_autonomous_benchmark_with_regression_routing(tmp_path: Path) -> Non
     assert res.exit_code == 0, res.output
     summary = json.loads(res.stdout)
     assert summary["complete"] is True
-    assert "Phase 0" in res.stderr
+    assert "Planning" in res.stderr
     assert "Tier-1 gate" in res.stderr
     assert "REGRESSED" in res.stderr
     assert "Run finished" in res.stderr
     assert any((ws / "logs").glob("*.log"))
 
-    # Phase 0 artifacts
+    # Planning artifacts
     assert (ws / "RESEARCH_REQUESTS.yaml").is_file()
     assert (ws / "DATA_PROFILE.md").is_file()
     assert (ws / "METHODOLOGY_SPEC.md").is_file()
@@ -88,7 +88,7 @@ def test_e2e_autonomous_benchmark_with_regression_routing(tmp_path: Path) -> Non
         text=True,
         check=True,
     )
-    assert "phase0" in git_log.stdout
+    assert "planning" in git_log.stdout
     assert "phase(event_selection)" in git_log.stdout
     assert "phase(stat_fit)" in git_log.stdout
     assert "phase(final_plots)" in git_log.stdout
@@ -118,30 +118,124 @@ def test_e2e_cli_with_input_manifest(tmp_path: Path) -> None:
     assert summary["complete"] is True
     assert (ws / "ANALYSIS_INPUT.yaml").is_file()
     assert (ws / "INDEXED_REFERENCES.yaml").is_file()
-    assert "Phase 0 pre-flight:" in res.stderr
+    assert "Planning pre-flight:" in res.stderr
     assert any((ws / "logs").glob("*.log"))
 
 
-def test_e2e_cli_quiet_suppresses_stderr_progress(tmp_path: Path) -> None:
-    ws = tmp_path / "quiet_ws"
+def test_planning_only_then_resume(tmp_path: Path) -> None:
+    ws = tmp_path / "p0_ws"
     runner = CliRunner()
-    res = runner.invoke(
+    base = ["run", "--goal", "Z peak", "--adapter", "mock", "--workspace", str(ws)]
+    res = runner.invoke(main, [*base, "--planning-only"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["complete"] is False
+    assert (ws / "METHODOLOGY_SPEC.md").is_file() and (ws / "DAG_PLAN.yaml").is_file()
+    plan = load_dag_plan(ws / "DAG_PLAN.yaml")
+    assert all(n.status == NodeStatus.PENDING for n in plan.nodes)
+    assert not (ws / "phases").exists() or not any((ws / "phases").iterdir())
+
+    res = runner.invoke(main, [*base, "--resume"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["complete"] is True
+
+
+def _write_manifest(path: Path, *, datasets: bool) -> None:
+    lines = ["analysis_name: blk", "goal: Z peak"]
+    if datasets:
+        lines += ["datasets:", "  - path: data.root"]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_missing_datasets_is_not_a_blocker(tmp_path: Path) -> None:
+    ws, manifest = tmp_path / "ws", tmp_path / "in.yaml"
+    _write_manifest(manifest, datasets=False)
+    res = CliRunner().invoke(
         main,
         [
             "run",
-            "--goal",
-            "Measure Z -> mu+ mu- quiet check",
-            "--mode",
-            "autonomous",
+            "--input",
+            str(manifest),
             "--adapter",
             "mock",
-            "--quiet",
             "--workspace",
             str(ws),
+            "--planning-only",
         ],
     )
     assert res.exit_code == 0, res.output
-    assert res.stderr == ""
-    summary = json.loads(res.stdout)
-    assert summary["complete"] is True
-    assert any((ws / "logs").glob("*.log"))
+    assert "no datasets declared" in res.stderr
+    assert (ws / "DAG_PLAN.yaml").is_file()
+
+
+def test_planning_stops_before_synthesis_when_a_brief_is_blocked(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from orchestrator.state_machine import planning as p0
+
+    ws, manifest = tmp_path / "ws", tmp_path / "in.yaml"
+    _write_manifest(manifest, datasets=True)
+    orig = p0.brief_is_blocked
+    monkeypatch.setattr(
+        p0,
+        "brief_is_blocked",
+        lambda path: "Status: BLOCKED — repo unreadable"
+        if path.name.startswith("rea_")
+        else orig(path),
+    )
+    res = CliRunner().invoke(
+        main, ["run", "--input", str(manifest), "--adapter", "mock", "--workspace", str(ws)]
+    )
+    assert res.exit_code == 2
+    assert "repo unreadable" in res.stderr
+    assert not (ws / "METHODOLOGY_SPEC.md").exists()  # synthesis step never ran
+
+
+def test_fresh_planning_archives_stale_research_instead_of_reusing_it(tmp_path: Path) -> None:
+    ws, manifest = tmp_path / "ws", tmp_path / "in.yaml"
+    _write_manifest(manifest, datasets=True)
+    base = ["run", "--input", str(manifest), "--adapter", "mock", "--workspace", str(ws)]
+    assert CliRunner().invoke(main, [*base, "--planning-only"]).exit_code == 0
+    (ws / "RESEARCH_REQUESTS.yaml").write_text("STALE\n", encoding="utf-8")
+
+    res = CliRunner().invoke(main, [*base, "--planning-only"])  # no --resume: fresh Planning
+    assert res.exit_code == 0, res.output
+    assert "archived" in res.stderr
+    archived = list((ws / ".invalidated").glob("*_planning_rerun/RESEARCH_REQUESTS.yaml"))
+    assert archived and archived[0].read_text(encoding="utf-8") == "STALE\n"
+    assert (ws / "RESEARCH_REQUESTS.yaml").read_text(encoding="utf-8") != "STALE\n"
+
+
+def test_stop_after_plan_then_resume_runs_gather_from_edited_requests(tmp_path: Path) -> None:
+    ws, manifest = tmp_path / "ws", tmp_path / "in.yaml"
+    _write_manifest(manifest, datasets=True)
+    base = ["run", "--input", str(manifest), "--adapter", "mock", "--workspace", str(ws)]
+
+    res = CliRunner().invoke(main, [*base, "--stop-after", "plan"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["stopped_after"] == "plan"
+    assert (ws / "RESEARCH_REQUESTS.yaml").is_file()
+    assert not (ws / "research_briefs").exists() and not (ws / "DAG_PLAN.yaml").exists()
+    assert len(list((ws / "logs").glob("*.log"))) == 1  # only the plan step turn ran
+
+    req = (ws / "RESEARCH_REQUESTS.yaml").read_text(encoding="utf-8")
+    (ws / "RESEARCH_REQUESTS.yaml").write_text(
+        req.replace("goal:", "goal: EDITED", 1), encoding="utf-8"
+    )
+    res = CliRunner().invoke(main, [*base, "--planning-only", "--resume"])
+    assert res.exit_code == 0, res.output
+    assert "skipping plan step" in res.stderr and "running the sub-agent gather step" in res.stderr
+    names = [p.name for p in (ws / "logs").glob("*.log")]
+    assert sum("planning_plan" in n for n in names) == 1  # plan step was not repeated
+    assert any("synthesize" in n for n in names)
+    assert (ws / "DAG_PLAN.yaml").is_file()
+
+
+def test_resume_rejects_invalid_hand_edited_requests_before_spending(tmp_path: Path) -> None:
+    ws, manifest = tmp_path / "ws", tmp_path / "in.yaml"
+    _write_manifest(manifest, datasets=True)
+    base = ["run", "--input", str(manifest), "--adapter", "mock", "--workspace", str(ws)]
+    assert CliRunner().invoke(main, [*base, "--stop-after", "plan"]).exit_code == 0
+    (ws / "RESEARCH_REQUESTS.yaml").write_text("literature_queries: not-a-list\n", encoding="utf-8")
+    res = CliRunner().invoke(main, [*base, "--resume"])
+    assert res.exit_code != 0 and "Invalid Planning input" in res.output
+    assert len(list((ws / "logs").glob("*.log"))) == 1

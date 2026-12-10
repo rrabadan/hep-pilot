@@ -139,7 +139,7 @@ class McpToolClient:
         tool_name: str,
         arguments: dict[str, Any] | None = None,
         *,
-        node_id: str = "phase0",
+        node_id: str = "planning",
     ) -> Any:
         """Invoke a permitted MCP tool and return parsed text/JSON payload."""
         if server_name not in self.servers:

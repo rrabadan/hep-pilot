@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,13 +21,36 @@ class WorkspaceContext:
     workspace_dir: Path
     repo_root: Path
     role_name: str
-    node_id: str = "phase0"
+    node_id: str = "planning"
     pass_name: str = ""
     task_prompt: str = ""
     relevant_files: list[Path] = field(default_factory=list)
     open_tickets: list[RegressionTicket] = field(default_factory=list)
     retry_feedback: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def build_hep_env(
+    ctx: WorkspaceContext, base_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Variables `hep-run` / `hep-env` read, plus this interpreter's bin dir on PATH.
+
+    `base_env` is the environment the agent will get (default: this process's); PATH is
+    extended from it, so a PATH set in a role's `env:` is kept.
+    """
+    env = {
+        "HEP_ROLE": ctx.role_name,
+        "HEP_WORKSPACE": str(ctx.workspace_dir.resolve()),
+        "HEP_NODE_ID": ctx.node_id,
+    }
+    limit = ctx.metadata.get("max_command_seconds")
+    if isinstance(limit, int) and limit > 0:
+        env["HEP_MAX_COMMAND_SECONDS"] = str(limit)
+    bin_dir = str(Path(sys.executable).parent)
+    path = (os.environ if base_env is None else base_env).get("PATH", "")
+    if bin_dir not in path.split(os.pathsep):
+        env["PATH"] = bin_dir + (os.pathsep + path if path else "")
+    return env
 
 
 @dataclass
@@ -100,7 +125,7 @@ def build_agent_prompt(
             "## Execution Constraints\n"
             "Do NOT spawn internal subagents or nested agent loops. "
             "Complete your assigned task directly and write your required workspace artifact(s); "
-            "Phase 0 fan-out and multi-role orchestration are owned exclusively by hep-pilot."
+            "Planning gather step and multi-role orchestration are owned exclusively by hep-pilot."
         )
     return "\n\n".join(parts)
 
@@ -112,10 +137,9 @@ class HarnessAdapter(ABC):
         self.config = config
 
     def estimate_cost(self, input_tokens: int, output_tokens: int) -> float:
-        return (
-            (input_tokens / 1_000_000.0) * self.config.input_cost_per_1m
-            + (output_tokens / 1_000_000.0) * self.config.output_cost_per_1m
-        )
+        return (input_tokens / 1_000_000.0) * self.config.input_cost_per_1m + (
+            output_tokens / 1_000_000.0
+        ) * self.config.output_cost_per_1m
 
     @abstractmethod
     def run_agent(

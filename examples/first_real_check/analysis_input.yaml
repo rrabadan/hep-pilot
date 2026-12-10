@@ -1,0 +1,28 @@
+# EDIT every value marked <...>.
+analysis_name: first_real_check
+novel_channel: true   # no prior measurement or search of the signal exists (a new topic)
+goal: "<one-sentence physics goal: observable, channel, selection region>"
+
+references:
+  core:
+    - source: "/ABS/PATH/TO/core_reference.pdf"
+      kind: "internal_note"            # internal_note | paper
+      tags: ["baseline"]
+      notes: "selection, fit, systematics"
+#  broad:
+#    - source: "/ABS/PATH/TO/other_paper.pdf"
+#      kind: "paper"
+#      notes: "<what to take from it>"
+
+reference_repos:
+  - url: "/ABS/PATH/TO/reference_repo_clone"   # local clone, see RUNBOOK step 3
+    provider: "local"
+    ref: "<branch, tag or commit>"
+    focus: ["selection", "mva classification"]
+    notes: "<what to reuse from this repo>"
+
+environment:
+  manager: pixi
+  channels: [conda-forge]
+  dependencies: ["python>=3.12,<3.14", "numpy", "scipy", "matplotlib", "pyyaml"]
+  pypi_dependencies: ["uproot>=5", "awkward>=2", "hist"]

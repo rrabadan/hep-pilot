@@ -15,37 +15,38 @@ from orchestrator.mcp_client import resolve_role_mcp_servers
 from orchestrator.schemas import (
     McpServersConfig,
 )
+from orchestrator.state_machine.context import RunContext, truncate_inline
 
 ROLE_CAPABILITIES: dict[str, dict[str, Any]] = {
     "lead_architect": {
         "categories": [],
         "max_access": "read_only",
-        "skills": [],
+        "skills": ["research-planning", "analysis-strategy", "final-report"],
     },
     "sub_literature_scout": {
         "categories": ["knowledgebase"],
         "max_access": "read_only",
-        "skills": ["literature-synthesis"],
+        "skills": ["literature-synthesis", "final-report"],
     },
     "sub_code_archaeologist": {
         "categories": ["code_archaeology"],
         "max_access": "read_only",
-        "skills": ["repo-reverse-engineer"],
+        "skills": ["repo-reverse-engineer", "final-report"],
     },
     "sub_data_profiler": {
         "categories": ["compute"],
         "max_access": "read_only",
-        "skills": [],
+        "skills": ["final-report"],
     },
     "implementer": {
         "categories": ["compute"],
         "max_access": "read_write",
-        "skills": ["hep-stat-validation"],
+        "skills": ["hep-stat-validation", "final-report"],
     },
     "adversarial_reviewer": {
         "categories": ["knowledgebase", "code_archaeology"],
         "max_access": "read_only",
-        "skills": ["plot-inspection"],
+        "skills": ["plot-inspection", "final-report"],
     },
 }
 
@@ -77,54 +78,61 @@ def resolve_mcps_for_role(
     )
 
 
-class RoleInvocationMixin:
-    """Role prompt/skill/MCP/adapter resolution and agent turn invocation."""
+class RoleRunner:
+    """Runs one agent turn: role prompt, skills, MCP servers, adapter, transcript and cost."""
+
+    def __init__(self, ctx: RunContext) -> None:
+        self.ctx = ctx
 
     def _load_role_prompt(self, role_name: str) -> str:
-        role_path = self.repo_root / "roles" / f"{role_name}.md"
+        role_path = self.ctx.repo_root / "roles" / f"{role_name}.md"
         if role_path.exists():
             return role_path.read_text(encoding="utf-8")
         return f"You are {role_name} in the autonomous HEP analysis framework."
 
     def _allowed_skills_for(self, role_name: str) -> list[Path]:
         names = ROLE_CAPABILITIES.get(role_name, {}).get("skills", [])
-        return [self.repo_root / "skills" / s / "SKILL.md" for s in names]
+        return [self.ctx.repo_root / "skills" / s / "SKILL.md" for s in names]
 
-    def _mcp_for(self, role_name: str) -> dict[str, Any]:
-        role_cfg = self.harnesses_config.roles.get(role_name)
-        return resolve_mcps_for_role(role_name, self.mcp_config, role_cfg)
+    def mcp_for(self, role_name: str) -> dict[str, Any]:
+        role_cfg = self.ctx.harnesses_config.roles.get(role_name)
+        return resolve_mcps_for_role(role_name, self.ctx.mcp_config, role_cfg)
 
     def _adapter_for(self, role_name: str) -> HarnessAdapter:
-        if role_name not in self.harnesses_config.roles:
+        if role_name not in self.ctx.harnesses_config.roles:
             raise KeyError(f"Role '{role_name}' missing from harnesses.yaml")
-        cfg = self.harnesses_config.roles[role_name]
+        cfg = self.ctx.harnesses_config.roles[role_name]
         return create_adapter(
             role_name,
             cfg,
-            override_adapter=self.override_adapter,
-            mock_handler=self.mock_handlers.get(role_name),
-            benchmark_defect=self.benchmark_defect,
+            override_adapter=self.ctx.override_adapter,
+            mock_handler=self.ctx.mock_handlers.get(role_name),
+            benchmark_defect=self.ctx.benchmark_defect,
         )
 
     def _write_transcript(self, **kwargs: Any) -> str:
         """Write a turn transcript; never let logging failures break or mask a turn."""
         try:
-            log_path = self.transcript_logger.write_turn(**kwargs)
-            return str(log_path.relative_to(self.workspace_dir))
+            log_path = self.ctx.transcript_logger.write_turn(**kwargs)
+            return str(log_path.relative_to(self.ctx.workspace_dir))
         except Exception as exc:
             return f"<transcript unavailable: {exc.__class__.__name__}>"
 
-    def _invoke_role(self, role_name: str, ctx: WorkspaceContext) -> AgentResult:
+    def invoke(self, role_name: str, ctx: WorkspaceContext) -> AgentResult:
+        ctx.metadata.setdefault(
+            "max_command_seconds",
+            self.ctx.thresholds_config.guardrails.max_local_command_seconds,
+        )
         adapter = self._adapter_for(role_name)
-        adapter_name = self.override_adapter or adapter.config.adapter
+        adapter_name = self.ctx.override_adapter or adapter.config.adapter
         role_prompt = self._load_role_prompt(role_name)
         skills = self._allowed_skills_for(role_name)
-        mcps = self._mcp_for(role_name)
+        mcps = self.mcp_for(role_name)
         model = adapter.config.model
 
-        self._emit_progress(f"[{ctx.node_id}] -> {role_name} ({adapter_name}/{model}) started")
+        self.ctx.emit_progress(f"[{ctx.node_id}] -> {role_name} ({adapter_name}/{model}) started")
 
-        with self.telemetry.span_invoke_agent(
+        with self.ctx.telemetry.span_invoke_agent(
             agent_role=role_name,
             model=model,
             node_id=ctx.node_id,
@@ -142,8 +150,8 @@ class RoleInvocationMixin:
                     error=f"{exc.__class__.__name__}: {exc}",
                     metadata={"exception_type": exc.__class__.__name__},
                 )
-                detail = self._truncate_inline(str(exc))
-                self._emit_progress(
+                detail = truncate_inline(str(exc))
+                self.ctx.emit_progress(
                     f"[{ctx.node_id}] <- {role_name} ERROR "
                     f"({exc.__class__.__name__}: {detail}) [log: {rel_log}]"
                 )
@@ -167,7 +175,7 @@ class RoleInvocationMixin:
             )
             res.metadata.setdefault("transcript_path", rel_log)
 
-            self.telemetry.record_usage(
+            self.ctx.telemetry.record_usage(
                 span,
                 model=model,
                 operation="invoke_agent",
@@ -181,9 +189,7 @@ class RoleInvocationMixin:
                 },
             )
 
-        with self._cost_lock:
-            self.total_cost_usd += res.cost_usd
-            running_total = self.total_cost_usd
+        running_total = self.ctx.add_cost(res.cost_usd)
 
         status_str = "ok" if res.success else "FAILED"
         done_msg = (
@@ -192,7 +198,7 @@ class RoleInvocationMixin:
             f"turn=${res.cost_usd:.4f}, total=${running_total:.4f})"
         )
         if not res.success:
-            detail = self._truncate_inline(res.error or res.summary)
+            detail = truncate_inline(res.error or res.summary)
             done_msg += f" | {detail} [log: {rel_log}]"
-        self._emit_progress(done_msg)
+        self.ctx.emit_progress(done_msg)
         return res

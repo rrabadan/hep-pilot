@@ -7,7 +7,9 @@ from pathlib import Path
 
 import click
 
+from orchestrator.environment import WorkspaceEnvironmentError
 from orchestrator.schemas import (
+    ResearchRequestsError,
     load_analysis_input,
     load_dag_plan,
     load_harnesses_config,
@@ -15,7 +17,14 @@ from orchestrator.schemas import (
     load_thresholds_config,
     parse_regression_tickets,
 )
-from orchestrator.state_machine import OrchestratorEngine, resolve_mcps_for_role
+from orchestrator.state_machine import (
+    OrchestratorEngine,
+    PlanningBlockedError,
+    resolve_mcps_for_role,
+)
+
+# Old names of the --stop-after values, still accepted.
+_STOP_ALIASES = {"pass1": "plan", "fanout": "gather"}
 
 
 def _resolve_repo_root() -> Path:
@@ -28,6 +37,49 @@ def _resolve_repo_root() -> Path:
 @click.group()
 def main() -> None:
     """Harness-Agnostic Autonomous HEP Analysis Orchestrator."""
+
+
+def _inside(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _check_agent_access(
+    harnesses_cfg: object,
+    analysis_input: object,
+    repo_root: Path,
+    adapter_override: str | None,
+) -> None:
+    """Fail fast if `claude_code` agents could not read the configured local reference repos."""
+
+    def uses_claude(role_cfg: object) -> bool:
+        return (adapter_override or role_cfg.adapter) == "claude_code"  # type: ignore[attr-defined]
+
+    roles = harnesses_cfg.roles  # type: ignore[attr-defined]
+    for name, role_cfg in roles.items():
+        if not uses_claude(role_cfg):
+            continue
+        for raw in role_cfg.add_dirs:
+            if not Path(raw).expanduser().is_dir():
+                raise click.UsageError(f"harnesses.yaml: {name}.add_dirs path not found: {raw}")
+
+    archaeologist = roles.get("sub_code_archaeologist")
+    if analysis_input is None or archaeologist is None or not uses_claude(archaeologist):
+        return
+    readable = [repo_root.resolve()] + [
+        Path(d).expanduser().resolve() for d in archaeologist.add_dirs
+    ]
+    for repo in analysis_input.reference_repos:  # type: ignore[attr-defined]
+        if repo.provider != "local":
+            continue
+        p = Path(repo.url).expanduser()
+        p = (p if p.is_absolute() else repo_root / p).resolve()
+        if not p.is_dir():
+            raise click.UsageError(f"reference_repos: local repo not found: {repo.url}")
+        if not any(_inside(p, r) for r in readable):
+            raise click.UsageError(
+                f"reference repo {p} is not readable by sub_code_archaeologist: add it to "
+                "`add_dirs` for that role in harnesses.yaml."
+            )
 
 
 @main.command("run")
@@ -85,6 +137,29 @@ def main() -> None:
     help="Node ID(s) whose human_gate is approved when resuming.",
 )
 @click.option(
+    "--planning-only",
+    "--phase0-only",
+    "planning_only",
+    is_flag=True,
+    help="Stop after Planning (research, spec, DAG plan); continue later with --resume.",
+)
+@click.option(
+    "--stop-after",
+    type=click.Choice(["plan", "gather", "pass1", "fanout"], case_sensitive=False),
+    metavar="[plan|gather]",
+    default=None,
+    help=(
+        "Stop Planning early to review it: 'plan' after the architect's research requests, "
+        "'gather' after the sub-agent briefs. Edit the files, then continue with --resume. "
+        "(pass1 and fanout are the old names for plan and gather.)"
+    ),
+)
+@click.option(
+    "--allow-blocked",
+    is_flag=True,
+    help="Continue to synthesis even if inputs are missing or sub-agent outputs are BLOCKED.",
+)
+@click.option(
     "--benchmark-defect",
     is_flag=True,
     help="In mock mode, inject an upstream mass-window defect to test regression routing.",
@@ -106,11 +181,17 @@ def run_cmd(
     adapter: str | None,
     resume: bool,
     approve_gates: tuple[str, ...],
+    planning_only: bool,
+    stop_after: str | None,
+    allow_blocked: bool,
     benchmark_defect: bool,
     quiet: bool,
 ) -> None:
-    """Run Phase 0 research and the deterministic DAG execution loop."""
+    """Run Planning research and the deterministic DAG execution loop."""
     analysis_input = load_analysis_input(input_path) if input_path is not None else None
+    snapshot = workspace / "ANALYSIS_INPUT.yaml"
+    if analysis_input is None and resume and snapshot.is_file():
+        analysis_input = load_analysis_input(snapshot)  # resume without --input: reuse the snapshot
     effective_goal = goal or (analysis_input.goal if analysis_input is not None else None)
     if not effective_goal:
         raise click.UsageError("Provide --goal and/or --input <ANALYSIS_INPUT.yaml>.")
@@ -125,6 +206,9 @@ def run_cmd(
     harnesses_cfg = load_harnesses_config(harnesses_path)
     thresholds_cfg = load_thresholds_config(thresholds_path)
     mcp_cfg = load_mcp_servers_config(mcp_path)
+    _check_agent_access(
+        harnesses_cfg, analysis_input, repo_root, adapter.lower() if adapter else None
+    )
 
     engine = OrchestratorEngine(
         repo_root=repo_root,
@@ -138,12 +222,42 @@ def run_cmd(
         command_str=f"hep-pilot run --mode {mode.lower()} --workspace {workspace}",
         progress_callback=(None if quiet else lambda line: click.echo(line, err=True)),
     )
-    plan = engine.run(
-        goal=effective_goal,
-        analysis_input=analysis_input,
-        resume=resume,
-        approved_gates=set(approve_gates),
-    )
+    try:
+        plan = engine.run(
+            goal=effective_goal,
+            analysis_input=analysis_input,
+            resume=resume,
+            approved_gates=set(approve_gates),
+            planning_only=planning_only,
+            allow_blocked=allow_blocked,
+            stop_after=_STOP_ALIASES.get(stop_after.lower(), stop_after.lower())
+            if stop_after
+            else None,
+        )
+    except PlanningBlockedError as exc:
+        click.echo("Planning blocked: fix the following, then re-run.", err=True)
+        for blocker in exc.blockers:
+            click.echo(f"  - {blocker}", err=True)
+        click.echo("Use --allow-blocked to continue anyway.", err=True)
+        raise SystemExit(2) from exc
+    except ResearchRequestsError as exc:  # an invalid hand-edited RESEARCH_REQUESTS.yaml
+        raise click.ClickException(f"Invalid Planning input: {exc}") from exc
+    except WorkspaceEnvironmentError as exc:
+        raise click.ClickException(f"Analysis environment: {exc}") from exc
+
+    if plan is None:  # stopped early via --stop-after
+        click.echo(
+            json.dumps(
+                {
+                    "stopped_after": _STOP_ALIASES.get(stop_after.lower(), stop_after.lower())
+                    if stop_after
+                    else None,
+                    "total_cost_usd": round(engine.total_cost_usd, 6),
+                },
+                indent=2,
+            )
+        )
+        return
 
     summary = {
         "analysis_name": plan.analysis_name,

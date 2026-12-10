@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import glob
-import threading
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 
 from orchestrator.decision_gate import DecisionGate
+from orchestrator.environment import EnvironmentManager
 from orchestrator.harness_adapter import (
     MockHandler,
 )
@@ -20,26 +18,23 @@ from orchestrator.schemas import (
     HarnessesConfig,
     McpServersConfig,
     NodeStatus,
+    ResearchRequestsError,
     ThresholdsConfig,
     load_dag_plan,
+    load_research_requests,
     save_dag_plan,
 )
+from orchestrator.state_machine.context import RunContext
 from orchestrator.state_machine.node_runner import NodeRunnerMixin
-from orchestrator.state_machine.phase0 import Phase0Mixin
-from orchestrator.state_machine.provenance import GitProvenanceManager
+from orchestrator.state_machine.planning import PlanningRunner
 from orchestrator.state_machine.regression import RegressionMixin
-from orchestrator.state_machine.roles import RoleInvocationMixin
+from orchestrator.state_machine.roles import RoleRunner
 from orchestrator.telemetry import (
     DEFAULT_MAX_FULL_HASH_BYTES,
-    DecisionLogger,
-    ProvenanceLogger,
-    TelemetryManager,
-    TranscriptLogger,
-    is_remote_uri,
 )
 
 
-class OrchestratorEngine(RoleInvocationMixin, Phase0Mixin, NodeRunnerMixin, RegressionMixin):
+class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
     """Deterministic control-plane state machine for HEP autonomous analyses."""
 
     def __init__(
@@ -60,88 +55,29 @@ class OrchestratorEngine(RoleInvocationMixin, Phase0Mixin, NodeRunnerMixin, Regr
         progress_callback: Callable[[str], None] | None = None,
         max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES,
     ) -> None:
-        self.repo_root = repo_root
-        self.workspace_dir = workspace_dir
-        self.workspace_dir.mkdir(parents=True, exist_ok=True)
-        self.harnesses_config = harnesses_config
-        self.thresholds_config = thresholds_config
-        self.mcp_config = mcp_config
-        self.mode = mode
-        self.override_adapter = override_adapter
-        self.mock_handlers = mock_handlers or {}
-        self.mcp_client = mcp_client
-        self.benchmark_defect = benchmark_defect
-        self.command_str = command_str
-
-        self.telemetry = TelemetryManager(self.workspace_dir)
-        self.decision_logger = DecisionLogger(self.workspace_dir)
-        self.provenance = GitProvenanceManager(
-            self.workspace_dir,
-            ProvenanceLogger(self.workspace_dir),
+        self.ctx = RunContext(
+            repo_root=repo_root,
+            workspace_dir=workspace_dir,
+            harnesses_config=harnesses_config,
+            thresholds_config=thresholds_config,
+            mcp_config=mcp_config,
+            mode=mode,
+            override_adapter=override_adapter,
+            mock_handlers=mock_handlers,
+            decision_gate=decision_gate,
+            mcp_client=mcp_client,
+            benchmark_defect=benchmark_defect,
+            command_str=command_str,
+            progress_callback=progress_callback,
             max_full_hash_bytes=max_full_hash_bytes,
         )
-        self.transcript_logger = TranscriptLogger(self.workspace_dir)
-        self.decision_gate = decision_gate or DecisionGate(
-            thresholds_config.tier1, telemetry=self.telemetry
-        )
+        self.roles = RoleRunner(self.ctx)
+        self.planning = PlanningRunner(self.ctx, self.roles)
 
-        self.progress_callback = progress_callback
-        self._progress_lock = threading.Lock()
-        self.total_cost_usd: float = 0.0
-        self._cost_lock = threading.Lock()
-        self._data_paths: list[str | Path] = []
-
-    def _register_data_target(self, raw: str) -> None:
-        cleaned = raw.strip()
-        if not cleaned:
-            return
-        if is_remote_uri(cleaned):
-            target: str | Path = cleaned
-        elif glob.has_magic(cleaned):
-            target = cleaned if Path(cleaned).is_absolute() else str(self.repo_root / cleaned)
-        else:
-            p = Path(cleaned)
-            target = p if p.is_absolute() else (self.repo_root / p)
-        if target not in self._data_paths:
-            self._data_paths.append(target)
-            self.provenance.invalidate_data_cache()
-
-    def _total_cost_snapshot(self) -> float:
-        with self._cost_lock:
-            return self.total_cost_usd
-
-    def _emit_progress(self, message: str) -> None:
-        if self.progress_callback is None:
-            return
-        stamp = datetime.now(UTC).strftime("%H:%M:%SZ")
-        line = f"[{stamp}] {message}"
-        with self._progress_lock:
-            try:
-                self.progress_callback(line)
-            except Exception:
-                # Progress output is optional (e.g. BrokenPipeError on closed stderr).
-                self.progress_callback = None
-
-    @staticmethod
-    def _truncate_inline(text: str, limit: int = 160) -> str:
-        first = ""
-        for raw_line in text.splitlines():
-            stripped = raw_line.strip()
-            if stripped:
-                first = " ".join(stripped.split())
-                break
-        if not first:
-            return ""
-        if len(first) <= limit:
-            return first
-        return first[: limit - 3] + "..."
-
-    def _check_budget(self) -> None:
-        limit = self.thresholds_config.guardrails.max_total_cost_usd
-        if self.total_cost_usd > limit:
-            raise RuntimeError(
-                f"Guardrail exceeded: total cost ${self.total_cost_usd:.4f} > limit ${limit:.4f}"
-            )
+    @property
+    def total_cost_usd(self) -> float:
+        """Total agent spend so far (used by the CLI summary)."""
+        return self.ctx.total_cost
 
     def run(
         self,
@@ -150,26 +86,60 @@ class OrchestratorEngine(RoleInvocationMixin, Phase0Mixin, NodeRunnerMixin, Regr
         analysis_input: AnalysisInput | None = None,
         resume: bool = False,
         approved_gates: set[str] | None = None,
-    ) -> DagPlan:
-        """Execute Phase 0 (unless resuming an existing DAG) and the deterministic DAG loop."""
+        planning_only: bool = False,
+        allow_blocked: bool = False,
+        stop_after: str | None = None,
+    ) -> DagPlan | None:
+        """Execute Planning (unless resuming an existing DAG) and the deterministic DAG loop.
+
+        With `planning_only`, stop once Planning has produced the plan; a later `--resume`
+        run executes the DAG nodes. With `stop_after` ("plan" or "gather"), stop earlier
+        and return None; `--resume` continues from there.
+        """
         approved_gate_set = approved_gates or set()
-        dag_path = self.workspace_dir / "DAG_PLAN.yaml"
-        spec_path = self.workspace_dir / "METHODOLOGY_SPEC.md"
+        dag_path = self.ctx.workspace_dir / "DAG_PLAN.yaml"
+        spec_path = self.ctx.workspace_dir / "METHODOLOGY_SPEC.md"
 
         try:
+            if not planning_only:  # fail before Planning spends money, not after
+                self._check_environment_tool(analysis_input)
             if not (resume and dag_path.exists() and spec_path.exists()):
-                self._emit_progress(
-                    f"Phase 0: starting (mode={self.mode}, workspace={self.workspace_dir})"
+                self.ctx.emit_progress(
+                    f"Planning: starting (mode={self.ctx.mode}, workspace={self.ctx.workspace_dir})"
                 )
-                self._run_phase0(goal, analysis_input=analysis_input)
+                finished = self.planning.run(
+                    goal,
+                    analysis_input=analysis_input,
+                    allow_blocked=allow_blocked,
+                    reuse_research=resume,
+                    stop_after=stop_after,
+                )
+                if not finished:
+                    return None
                 plan = load_dag_plan(dag_path)
             else:
+                if stop_after:  # Planning is skipped, so there is nothing to stop after
+                    self.ctx.emit_progress(
+                        f"Planning is already complete (DAG_PLAN.yaml exists); stopping before "
+                        f"DAG execution because --stop-after {stop_after} was given."
+                    )
+                    return None
                 plan = load_dag_plan(dag_path)
+                self._register_data_targets(analysis_input)
                 approved_count = sum(1 for n in plan.nodes if n.status == NodeStatus.APPROVED)
-                self._emit_progress(
+                self.ctx.emit_progress(
                     f"Resuming DAG '{plan.analysis_name}' "
                     f"({approved_count}/{len(plan.nodes)} nodes approved)"
                 )
+
+            if planning_only:
+                self.ctx.emit_progress(
+                    f"Planning complete ({len(plan.nodes)} nodes planned); stopping before DAG "
+                    f"execution. Review the workspace, then re-run with --resume."
+                )
+                return plan
+
+            self._bootstrap_environment(analysis_input)
 
             if resume and approved_gate_set:
                 for node in plan.nodes:
@@ -178,13 +148,51 @@ class OrchestratorEngine(RoleInvocationMixin, Phase0Mixin, NodeRunnerMixin, Regr
                 save_dag_plan(plan, dag_path)
 
             final_plan = self._run_dag_loop(plan, dag_path, approved_gate_set)
-            self._emit_progress(
+            self.ctx.emit_progress(
                 f"Run finished: complete={final_plan.is_complete()}, "
-                f"total_cost=${self._total_cost_snapshot():.4f}"
+                f"total_cost=${self.ctx.total_cost:.4f}"
             )
             return final_plan
         finally:
-            self.telemetry.shutdown()
+            self.ctx.telemetry.shutdown()
+
+    def _check_environment_tool(self, analysis_input: AnalysisInput | None) -> None:
+        """Fail early if the configured environment manager (pixi or uv) is not installed."""
+        if analysis_input is None:
+            return
+        env_mgr = EnvironmentManager(self.ctx.workspace_dir, analysis_input.environment)
+        if env_mgr.enabled:
+            env_mgr.check_tool()
+
+    def _register_data_targets(self, analysis_input: AnalysisInput | None) -> None:
+        """Record the datasets for provenance when Planning is skipped (a resumed run)."""
+        if analysis_input is not None:
+            for ds in analysis_input.datasets:
+                self.ctx.register_data_target(ds.path)
+        req_path = self.ctx.workspace_dir / "RESEARCH_REQUESTS.yaml"
+        if req_path.exists():
+            try:
+                for p in load_research_requests(req_path).data_profile_request.data_paths:
+                    self.ctx.register_data_target(p)
+            except ResearchRequestsError as exc:
+                self.ctx.emit_progress(
+                    f"Data paths from RESEARCH_REQUESTS.yaml not recorded: {exc}"
+                )
+
+    def _bootstrap_environment(self, analysis_input: AnalysisInput | None) -> None:
+        """Create/refresh the analysis environment before any node runs (idempotent).
+
+        Planning needs no environment; implementers do, through `hep-run`.
+        """
+        if analysis_input is None:
+            return
+        env_mgr = EnvironmentManager(self.ctx.workspace_dir, analysis_input.environment)
+        if env_mgr.enabled:
+            self.ctx.emit_progress(
+                f"Bootstrapping {analysis_input.environment.manager} environment "
+                f"in {self.ctx.workspace_dir}..."
+            )
+            env_mgr.bootstrap()
 
     def _run_dag_loop(
         self,
@@ -192,12 +200,12 @@ class OrchestratorEngine(RoleInvocationMixin, Phase0Mixin, NodeRunnerMixin, Regr
         dag_path: Path,
         approved_gates: set[str],
     ) -> DagPlan:
-        spec_path = self.workspace_dir / "METHODOLOGY_SPEC.md"
+        spec_path = self.ctx.workspace_dir / "METHODOLOGY_SPEC.md"
         methodology_text = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
-        tickets_path = self.workspace_dir / "REGRESSION_TICKETS.md"
+        tickets_path = self.ctx.workspace_dir / "REGRESSION_TICKETS.md"
 
         while not plan.is_complete():
-            self._check_budget()
+            self.ctx.check_budget()
             ready = plan.ready_nodes()
             if not ready:
                 halted = [n.id for n in plan.nodes if n.status == NodeStatus.HALTED_HUMAN_GATE]
@@ -209,10 +217,10 @@ class OrchestratorEngine(RoleInvocationMixin, Phase0Mixin, NodeRunnerMixin, Regr
                 )
 
             node = ready[0]
-            if self.mode == "gated" and node.human_gate and node.id not in approved_gates:
+            if self.ctx.mode == "gated" and node.human_gate and node.id not in approved_gates:
                 node.status = NodeStatus.HALTED_HUMAN_GATE
                 save_dag_plan(plan, dag_path)
-                self.decision_logger.log(
+                self.ctx.decision_logger.log(
                     DecisionLogEntry(
                         node_id=node.id,
                         agent_role="orchestrator",
@@ -220,7 +228,7 @@ class OrchestratorEngine(RoleInvocationMixin, Phase0Mixin, NodeRunnerMixin, Regr
                         tier2_verdict="halted_human_gate",
                     )
                 )
-                self._emit_progress(
+                self.ctx.emit_progress(
                     f"[{node.id}] halted at human_gate "
                     f"(resume with --resume --approve-gate {node.id})"
                 )

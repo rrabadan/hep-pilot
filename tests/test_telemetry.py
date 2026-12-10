@@ -114,9 +114,7 @@ def test_transcript_logger_writes_structured_unique_logs(tmp_path: Path) -> None
     assert all(p.is_file() for p in paths)
 
 
-def test_hash_paths_size_threshold_dir_glob_and_remote_uris(
-    monkeypatch, tmp_path: Path
-) -> None:
+def test_hash_paths_size_threshold_dir_glob_and_remote_uris(monkeypatch, tmp_path: Path) -> None:
     small = tmp_path / "small.json"
     small.write_text('{"ok": true}', encoding="utf-8")
 

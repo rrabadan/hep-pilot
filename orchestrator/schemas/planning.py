@@ -1,12 +1,13 @@
-"""Phase 0 schemas (`ANALYSIS_INPUT.yaml`, `INDEXED_REFERENCES.yaml`, `RESEARCH_REQUESTS.yaml`)."""
+"""Planning schemas (`ANALYSIS_INPUT.yaml`, `INDEXED_REFERENCES.yaml`, `RESEARCH_REQUESTS.yaml`)."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 # ---------------------------------------------------------------------------
 # Per-Analysis Input Manifest (`ANALYSIS_INPUT.yaml`) & Indexed Refs
@@ -49,18 +50,29 @@ class DatasetInput(BaseModel):
     notes: str = ""
 
 
+class EnvironmentSpec(BaseModel):
+    """Per-analysis runtime environment (`workspace/env/`), bootstrapped in Planning."""
+
+    manager: Literal["none", "pixi", "uv"] = "none"
+    channels: list[str] = Field(default_factory=lambda: ["conda-forge"])
+    dependencies: list[str] = Field(default_factory=lambda: ["python>=3.12,<3.14"])
+    pypi_dependencies: list[str] = Field(default_factory=list)
+
+
 class AnalysisInput(BaseModel):
     """Per-analysis input manifest (`ANALYSIS_INPUT.yaml`)."""
 
     analysis_name: str = "hep_analysis"
     goal: str
+    novel_channel: bool = False  # True: no prior measurement/search of the signal exists
     references: ReferenceSpec = Field(default_factory=ReferenceSpec)
     reference_repos: list[ReferenceRepo] = Field(default_factory=list)
     datasets: list[DatasetInput] = Field(default_factory=list)
+    environment: EnvironmentSpec = Field(default_factory=EnvironmentSpec)
 
 
 class IndexedReference(BaseModel):
-    """Resolved knowledgebase reference recorded by Phase 0 Pre-Flight."""
+    """Resolved knowledgebase reference recorded by Planning Pre-Flight."""
 
     source: str
     tier: Literal["core", "broad"]
@@ -90,7 +102,7 @@ class IngestDocumentItem(BaseModel):
 
 
 class IngestRequest(BaseModel):
-    """Wire payload sent by Phase 0 Pre-Flight to a knowledgebase `ingest_tool`."""
+    """Wire payload sent by Planning Pre-Flight to a knowledgebase `ingest_tool`."""
 
     documents: list[IngestDocumentItem] = Field(default_factory=list)
 
@@ -144,7 +156,7 @@ def save_indexed_references(refs: IndexedReferences, path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Phase 0: RESEARCH_REQUESTS.yaml
+# Planning: RESEARCH_REQUESTS.yaml
 # ---------------------------------------------------------------------------
 
 
@@ -179,19 +191,66 @@ class DataProfileRequest(BaseModel):
     notes: str = ""
 
 
+class MissingSource(BaseModel):
+    """A source the analysis needs that is not in the knowledgebase (reported, not fetched)."""
+
+    description: str
+    reason: str = ""
+    hint: str = ""  # title, arXiv/INSPIRE id, or report number; unverified
+
+
 class ResearchRequests(BaseModel):
-    """Lead Architect Pass 1 output schema (`RESEARCH_REQUESTS.yaml`)."""
+    """Lead Architect plan step output schema (`RESEARCH_REQUESTS.yaml`)."""
 
     goal: str
     literature_queries: list[LiteratureQuery] = Field(default_factory=list)
     code_archaeology_queries: list[CodeArchaeologyQuery] = Field(default_factory=list)
     data_profile_request: DataProfileRequest = Field(default_factory=DataProfileRequest)
+    missing_sources: list[MissingSource] = Field(default_factory=list)
+    # Architect's own expectations; NOT given to scouts (keeps their queries neutral).
+    architect_priors: list[str] = Field(default_factory=list)
+
+
+class ResearchRequestsError(ValueError):
+    """RESEARCH_REQUESTS.yaml is not valid YAML or does not match the schema."""
+
+
+_PLAIN_SCALAR_LINE = re.compile(r"^(\s*(?:-\s+)?[A-Za-z_][\w-]*:\s+)([^\s\"'\[{|>&*!%@`#].*)$")
+# A bare list item that is prose, not a `key: value` mapping item.
+_PLAIN_LIST_ITEM = re.compile(r"^(\s*-\s+)(?![A-Za-z_][\w-]*:\s)([^\s\"'\[{|>&*!%@`#-].*)$")
+
+
+def _quote_ambiguous_scalars(text: str) -> str:
+    """Double-quote single-line plain values containing `: ` or ` #` (invalid unquoted YAML).
+
+    Agents often write free text such as `hint: PDG [expert-prior: verify]` (or a list item
+    like `- Expect ~5 fb: [expert-prior: verify]`); the inner `: ` makes it a YAML syntax
+    error. Only applied as a fallback after a failed parse.
+    """
+    out: list[str] = []
+    for line in text.splitlines():
+        m = _PLAIN_SCALAR_LINE.match(line) or _PLAIN_LIST_ITEM.match(line)
+        if m and (": " in m.group(2) or " #" in m.group(2)):
+            value = m.group(2).replace("\\", "\\\\").replace('"', '\\"')
+            line = f'{m.group(1)}"{value}"'
+        out.append(line)
+    return "\n".join(out) + "\n"
 
 
 def load_research_requests(path: Path) -> ResearchRequests:
-    """Load and validate RESEARCH_REQUESTS.yaml."""
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return ResearchRequests.model_validate(raw)
+    """Load and validate RESEARCH_REQUESTS.yaml (repairing unquoted `: ` in free text)."""
+    text = path.read_text(encoding="utf-8")
+    try:
+        raw = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        try:
+            raw = yaml.safe_load(_quote_ambiguous_scalars(text)) or {}
+        except yaml.YAMLError as exc:
+            raise ResearchRequestsError(f"{path.name} is not valid YAML: {exc}") from exc
+    try:
+        return ResearchRequests.model_validate(raw)
+    except ValidationError as exc:
+        raise ResearchRequestsError(f"{path.name} does not match the schema: {exc}") from exc
 
 
 def save_research_requests(req: ResearchRequests, path: Path) -> None:

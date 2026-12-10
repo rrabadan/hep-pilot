@@ -14,6 +14,7 @@ from orchestrator.harness_adapter.base import (
     HarnessAdapter,
     WorkspaceContext,
     build_agent_prompt,
+    build_hep_env,
 )
 from orchestrator.harness_adapter.output_parsers import (
     _coerce_subprocess_text,
@@ -81,8 +82,13 @@ class ClaudeCodeAdapter(HarnessAdapter):
             self.config.args_template, "--permission-mode"
         ):
             cmd.extend(["--permission-mode", self.config.permission_mode])
-        if add_dirs and not _has_flag(self.config.args_template, "--add-dir"):
-            for directory in add_dirs:
+        already = {
+            self.config.args_template[i + 1]
+            for i, a in enumerate(self.config.args_template[:-1])
+            if a == "--add-dir"
+        }
+        for directory in add_dirs or []:
+            if str(directory) not in already:
                 cmd.extend(["--add-dir", str(directory)])
         if mcp_json_path is not None:
             cmd.extend(["--mcp-config", str(mcp_json_path)])
@@ -128,11 +134,16 @@ class ClaudeCodeAdapter(HarnessAdapter):
         )
         env = os.environ.copy()
         env.update(self.config.env)
+        env.update(build_hep_env(workspace_context, env))
         env["HEP_ALLOW_INTERNAL_SUBAGENTS"] = "1" if self.config.allow_internal_subagents else "0"
 
         repo_resolved = workspace_context.repo_root.resolve()
         ws_resolved = workspace_context.workspace_dir.resolve()
         add_dirs = [repo_resolved] if repo_resolved != ws_resolved else []
+        for extra in self.config.add_dirs:
+            resolved = Path(extra).expanduser().resolve()
+            if resolved not in add_dirs and resolved != ws_resolved:
+                add_dirs.append(resolved)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             mcp_json_path: Path | None = None

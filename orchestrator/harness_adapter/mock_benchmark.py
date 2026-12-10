@@ -53,9 +53,9 @@ class MockAdapter(HarnessAdapter):
     ) -> AgentResult:
         if self._handler is not None:
             return self._handler(role_prompt, workspace_context, allowed_skills, mcp_config)
-        return _BenchmarkMockRunner(
-            self.config, benchmark_defect=self.benchmark_defect
-        ).execute(workspace_context)
+        return _BenchmarkMockRunner(self.config, benchmark_defect=self.benchmark_defect).execute(
+            workspace_context
+        )
 
 
 class _BenchmarkMockRunner:
@@ -69,10 +69,10 @@ class _BenchmarkMockRunner:
         start = time.monotonic()
         role = ctx.role_name
         if role == "lead_architect":
-            if ctx.pass_name == "pass1":
-                res = self._lead_architect_pass1(ctx)
+            if ctx.pass_name == "plan":
+                res = self._lead_architect_plan(ctx)
             else:
-                res = self._lead_architect_pass2(ctx)
+                res = self._lead_architect_synthesize(ctx)
         elif role == "sub_literature_scout":
             res = self._literature_scout(ctx)
         elif role == "sub_code_archaeologist":
@@ -92,13 +92,12 @@ class _BenchmarkMockRunner:
         if res.output_tokens == 0:
             res.output_tokens = 650
         if res.cost_usd == 0.0:
-            res.cost_usd = (
-                (res.input_tokens / 1_000_000.0) * self.config.input_cost_per_1m
-                + (res.output_tokens / 1_000_000.0) * self.config.output_cost_per_1m
-            )
+            res.cost_usd = (res.input_tokens / 1_000_000.0) * self.config.input_cost_per_1m + (
+                res.output_tokens / 1_000_000.0
+            ) * self.config.output_cost_per_1m
         return res
 
-    def _lead_architect_pass1(self, ctx: WorkspaceContext) -> AgentResult:
+    def _lead_architect_plan(self, ctx: WorkspaceContext) -> AgentResult:
         data_file = ctx.repo_root / "examples" / "z_mumu_benchmark" / "data" / "events.json"
         req = ResearchRequests(
             goal=ctx.goal,
@@ -137,13 +136,13 @@ class _BenchmarkMockRunner:
         return AgentResult(
             success=True,
             summary=(
-                "Synthesized Phase 0 Pass 1 RESEARCH_REQUESTS.yaml "
+                "Synthesized RESEARCH_REQUESTS.yaml in the plan step "
                 "with 2 lit, 1 repo, and 1 data query."
             ),
             output_files=[out],
             citations=["goal:user_request"],
             alternatives_rejected=[
-                "Skipped single-pass monolithic prompt in favor of scoped fan-out"
+                "Skipped single-pass monolithic prompt in favor of scoped sub-agent queries"
             ],
         )
 
@@ -243,7 +242,7 @@ class _BenchmarkMockRunner:
             citations=["DATA_PROFILE.md#Events"],
         )
 
-    def _lead_architect_pass2(self, ctx: WorkspaceContext) -> AgentResult:
+    def _lead_architect_synthesize(self, ctx: WorkspaceContext) -> AgentResult:
         spec_path = ctx.workspace_dir / "METHODOLOGY_SPEC.md"
         spec_content = (
             "# Methodology Specification: Z -> mu+ mu- Fiducial Cross Section & Mass Peak\n\n"
@@ -334,15 +333,14 @@ class _BenchmarkMockRunner:
             # Inject an intentional truncated mass window on first pass if benchmark_defect=True
             # and no ticket has requested fixing it yet.
             has_fix_ticket = any(
-                "60" in t.requested_fix or "window" in t.summary.lower()
-                for t in ctx.open_tickets
+                "60" in t.requested_fix or "window" in t.summary.lower() for t in ctx.open_tickets
             )
             use_defect = self.benchmark_defect and not has_fix_ticket
             m_low, m_high = (80.0, 102.0) if use_defect else (60.0, 120.0)
 
             script = phase_dir / "select_events.py"
             script.write_text(
-                f'''import json, math
+                f"""import json, math
 from pathlib import Path
 
 DATA_FILE = Path({str(data_file)!r})
@@ -392,7 +390,7 @@ cutflow = {{
 (OUT_DIR / "cutflow.json").write_text(json.dumps(cutflow, indent=2))
 (OUT_DIR / "selected_events.json").write_text(json.dumps(selected, indent=2))
 print(f"Selected {{len(selected)}}/{{c_total}} events in [{{M_LOW}}, {{M_HIGH}}] GeV")
-''',
+""",
                 encoding="utf-8",
             )
             proc = subprocess.run(
@@ -422,7 +420,7 @@ print(f"Selected {{len(selected)}}/{{c_total}} events in [{{M_LOW}}, {{M_HIGH}}]
             sel_dir = ctx.workspace_dir / "phases" / "event_selection"
             script = phase_dir / "run_fit.py"
             script.write_text(
-                f'''import json, math
+                f"""import json, math
 from pathlib import Path
 
 SEL_DIR = Path({str(sel_dir)!r})
@@ -463,7 +461,7 @@ stat_validation = {{
 (OUT_DIR / "fit_results.json").write_text(json.dumps(fit_results, indent=2))
 (OUT_DIR / "stat_validation.json").write_text(json.dumps(stat_validation, indent=2))
 print(f"Fit complete: mZ={{fit_results['fitted_mZ_gev']}} GeV, sideband={{len(sideband_events)}}")
-''',
+""",
                 encoding="utf-8",
             )
             proc = subprocess.run(
@@ -496,7 +494,7 @@ print(f"Fit complete: mZ={{fit_results['fitted_mZ_gev']}} GeV, sideband={{len(si
             fit_res_path = ctx.workspace_dir / "phases" / "stat_fit" / "fit_results.json"
             script = phase_dir / "make_plots.py"
             script.write_text(
-                f'''import json
+                f"""import json
 from pathlib import Path
 
 SEL = json.loads(Path({str(sel_events_path)!r}).read_text())
@@ -530,7 +528,7 @@ svg = (
 )
 (OUT_DIR / "m_mumu_distribution.svg").write_text(svg)
 print("Generated m_mumu_distribution.svg")
-''',
+""",
                 encoding="utf-8",
             )
             proc = subprocess.run(

@@ -269,3 +269,16 @@ def test_parse_review_verdict_variants(tmp_path: Path) -> None:
     for content, expected in cases:
         review.write_text(content, encoding="utf-8")
         assert parse_review_verdict(review) == expected
+
+
+def test_load_research_requests_repairs_unquoted_colon_in_free_text(tmp_path) -> None:
+    from orchestrator.schemas import load_research_requests
+
+    f = tmp_path / "RESEARCH_REQUESTS.yaml"
+    f.write_text(
+        "goal: g\nmissing_sources:\n  - description: PDG values\n    reason: none listed\n"
+        "    hint: PDG Review [expert-prior: verify]\n",
+        encoding="utf-8",
+    )
+    req = load_research_requests(f)
+    assert req.missing_sources[0].hint == "PDG Review [expert-prior: verify]"

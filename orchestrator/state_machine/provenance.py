@@ -6,6 +6,7 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
+from orchestrator.environment import ENV_GIT_EXCLUDES, lock_hash_for
 from orchestrator.schemas import (
     ProvenanceEntry,
 )
@@ -35,6 +36,10 @@ DEFAULT_WORKSPACE_GITIGNORE = "\n".join(
         "/.invalidated/",
         "/logs/",
         ".gemini/settings.json",
+        "",
+        "# Materialized analysis environment (manifest + lock at the root are tracked)",
+        "/.pixi/",
+        "/.venv/",
         "",
         "# Python caches",
         "__pycache__/",
@@ -82,11 +87,13 @@ class GitProvenanceManager:
         try:
             exclude.parent.mkdir(parents=True, exist_ok=True)
             existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-            if "/logs/" not in existing.splitlines():
+            present = set(existing.splitlines())
+            missing = [p for p in ("/logs/", *ENV_GIT_EXCLUDES) if p not in present]
+            if missing:
                 with exclude.open("a", encoding="utf-8") as fh:
                     if existing and not existing.endswith("\n"):
                         fh.write("\n")
-                    fh.write("/logs/\n")
+                    fh.write("\n".join(missing) + "\n")
         except OSError:
             pass
 
@@ -163,6 +170,7 @@ class GitProvenanceManager:
                 base_dir=self.workspace_dir,
                 max_full_hash_bytes=self.max_full_hash_bytes,
             ),
+            env_lock_hash=lock_hash_for(self.workspace_dir),
             command=command,
             status=status,
         )

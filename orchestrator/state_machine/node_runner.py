@@ -19,25 +19,16 @@ from orchestrator.schemas import (
     parse_review_verdict,
     save_dag_plan,
 )
+from orchestrator.state_machine.context import dedupe_existing_paths, truncate_inline
 
 
 class NodeRunnerMixin:
     """Single-node execution: implementer, Tier-1 gate, Tier-2 review, retry, approval."""
 
-    @staticmethod
-    def _dedupe_existing_paths(paths: list[Path]) -> list[Path]:
-        seen: set[Path] = set()
-        result: list[Path] = []
-        for path in paths:
-            if path.exists() and path not in seen:
-                seen.add(path)
-                result.append(path)
-        return result
-
     def _collect_upstream_deliverables(self, plan: DagPlan, node: DagNode) -> list[Path]:
         collected: list[Path] = []
         for dep_id in node.depends_on:
-            dep_dir = self.workspace_dir / "phases" / dep_id
+            dep_dir = self.ctx.workspace_dir / "phases" / dep_id
             if not dep_dir.exists():
                 continue
             dep_node = plan.get_node(dep_id)
@@ -64,26 +55,26 @@ class NodeRunnerMixin:
         methodology_text: str,
         tickets_path: Path,
     ) -> None:
-        phase_dir = self.workspace_dir / "phases" / node.id
+        phase_dir = self.ctx.workspace_dir / "phases" / node.id
         phase_dir.mkdir(parents=True, exist_ok=True)
 
         node.status = NodeStatus.RUNNING
         save_dag_plan(plan, dag_path)
         attempt = f" (attempt {node.retries + 1})" if node.retries > 0 else ""
-        self._emit_progress(f"[{node.id}] starting node '{node.name}'{attempt}")
+        self.ctx.emit_progress(f"[{node.id}] starting node '{node.name}'{attempt}")
 
         open_tickets = [
             t
             for t in parse_regression_tickets(tickets_path)
             if t.status == "open" and t.target_node == node.id
         ]
-        briefs_dir = self.workspace_dir / "research_briefs"
-        relevant = self._dedupe_existing_paths(
+        briefs_dir = self.ctx.workspace_dir / "research_briefs"
+        relevant = dedupe_existing_paths(
             [
                 spec_path,
-                self.workspace_dir / "DATA_PROFILE.md",
-                self.workspace_dir / "ANALYSIS_INPUT.yaml",
-                self.workspace_dir / "INDEXED_REFERENCES.yaml",
+                self.ctx.workspace_dir / "DATA_PROFILE.md",
+                self.ctx.workspace_dir / "ANALYSIS_INPUT.yaml",
+                self.ctx.workspace_dir / "INDEXED_REFERENCES.yaml",
                 *(sorted(briefs_dir.glob("*.md")) if briefs_dir.exists() else []),
                 *self._collect_upstream_deliverables(plan, node),
             ]
@@ -95,7 +86,7 @@ class NodeRunnerMixin:
             if node.last_error:
                 fb_lines.append(f"Failure reason: {node.last_error}")
             if review_path.exists():
-                relevant = self._dedupe_existing_paths([*relevant, review_path])
+                relevant = dedupe_existing_paths([*relevant, review_path])
                 fb_lines.append(
                     f"Inspect the prior Tier-2 audit at {review_path} and address all findings."
                 )
@@ -103,8 +94,8 @@ class NodeRunnerMixin:
 
         impl_ctx = WorkspaceContext(
             goal=plan.goal,
-            workspace_dir=self.workspace_dir,
-            repo_root=self.repo_root,
+            workspace_dir=self.ctx.workspace_dir,
+            repo_root=self.ctx.repo_root,
             role_name="implementer",
             node_id=node.id,
             task_prompt=f"{node.name}: {node.description}\nDeliverables: {node.deliverables}",
@@ -112,8 +103,8 @@ class NodeRunnerMixin:
             open_tickets=open_tickets,
             retry_feedback=retry_feedback,
         )
-        impl_res = self._invoke_role("implementer", impl_ctx)
-        self._check_budget()
+        impl_res = self.roles.invoke("implementer", impl_ctx)
+        self.ctx.check_budget()
 
         # TODO(async-compute): Support `JOB_HANDLE.yaml` handoff here—transition node to
         # `awaiting_job` and poll Slurm/HTCondor/PanDA/CRAB jobs via `McpToolClient`
@@ -122,17 +113,17 @@ class NodeRunnerMixin:
         # Tier-1 Gate
         node.status = NodeStatus.TIER1_GATE
         save_dag_plan(plan, dag_path)
-        t1_eval = self.decision_gate.evaluate(
+        t1_eval = self.ctx.decision_gate.evaluate(
             node=node,
             agent_result=impl_res,
             phase_dir=phase_dir,
             methodology_excerpt=methodology_text,
-            mode=self.mode,
+            mode=self.ctx.mode,
         )
         node.last_confidence = t1_eval.confidence
-        self._emit_progress(
+        self.ctx.emit_progress(
             f"[{node.id}] Tier-1 gate: confidence={t1_eval.confidence:.2f} -> "
-            f"{t1_eval.decision.value} ({self._truncate_inline(t1_eval.rationale, 120)})"
+            f"{t1_eval.decision.value} ({truncate_inline(t1_eval.rationale, 120)})"
         )
 
         if t1_eval.decision == GateDecision.AUTO_APPROVE:
@@ -153,7 +144,7 @@ class NodeRunnerMixin:
                 node.status = NodeStatus.HALTED_HUMAN_GATE
                 node.last_error = t1_eval.rationale
                 save_dag_plan(plan, dag_path)
-                self.decision_logger.log(
+                self.ctx.decision_logger.log(
                     DecisionLogEntry(
                         node_id=node.id,
                         agent_role="implementer",
@@ -163,7 +154,7 @@ class NodeRunnerMixin:
                         tier2_verdict="halted_human_gate",
                     )
                 )
-                self._emit_progress(
+                self.ctx.emit_progress(
                     f"[{node.id}] halted at human_gate after Tier-1 gate "
                     f"(confidence={t1_eval.confidence:.2f})"
                 )
@@ -189,11 +180,11 @@ class NodeRunnerMixin:
         deliverable_paths = [
             phase_dir / rel for rel in node.deliverables if (phase_dir / rel).exists()
         ]
-        reviewer_relevant = self._dedupe_existing_paths(
+        reviewer_relevant = dedupe_existing_paths(
             [
                 spec_path,
-                self.workspace_dir / "DATA_PROFILE.md",
-                self.workspace_dir / "INDEXED_REFERENCES.yaml",
+                self.ctx.workspace_dir / "DATA_PROFILE.md",
+                self.ctx.workspace_dir / "INDEXED_REFERENCES.yaml",
                 *deliverable_paths,
                 phase_dir / "smoke_test.log",
                 *self._collect_upstream_deliverables(plan, node),
@@ -207,8 +198,8 @@ class NodeRunnerMixin:
             t1_lines.append(f"Tier-1 findings: {'; '.join(t1_eval.findings)}")
         rev_ctx = WorkspaceContext(
             goal=plan.goal,
-            workspace_dir=self.workspace_dir,
-            repo_root=self.repo_root,
+            workspace_dir=self.ctx.workspace_dir,
+            repo_root=self.ctx.repo_root,
             role_name="adversarial_reviewer",
             node_id=node.id,
             task_prompt=(
@@ -225,8 +216,8 @@ class NodeRunnerMixin:
         )
         # Remove any stale review so a prior attempt's verdict can never be read as fresh.
         review_path.unlink(missing_ok=True)
-        rev_res = self._invoke_role("adversarial_reviewer", rev_ctx)
-        self._check_budget()
+        rev_res = self.roles.invoke("adversarial_reviewer", rev_ctx)
+        self.ctx.check_budget()
 
         post_tickets = parse_regression_tickets(tickets_path)
         new_tickets = [
@@ -302,7 +293,7 @@ class NodeRunnerMixin:
         save_dag_plan(plan, dag_path)
         mark_tickets_resolved(node.id, tickets_path)
 
-        self.decision_logger.log(
+        self.ctx.decision_logger.log(
             DecisionLogEntry(
                 node_id=node.id,
                 agent_role="implementer",
@@ -314,17 +305,17 @@ class NodeRunnerMixin:
             )
         )
         artifact_paths = sorted(p for p in phase_dir.rglob("*") if p.is_file())
-        self.provenance.commit_phase(
+        self.ctx.provenance.commit_phase(
             node_id=node.id,
             message=f"phase({node.id}): approved ({tier2_verdict})",
             artifact_paths=artifact_paths,
-            data_paths=self._data_paths,
-            command=self.command_str,
+            data_paths=self.ctx.data_paths,
+            command=self.ctx.command_str,
             status="approved",
         )
-        self._emit_progress(
+        self.ctx.emit_progress(
             f"[{node.id}] APPROVED ({tier2_verdict}, confidence={confidence:.2f}, "
-            f"total=${self._total_cost_snapshot():.4f})"
+            f"total=${self.ctx.total_cost:.4f})"
         )
 
     def _handle_retry(
@@ -339,11 +330,11 @@ class NodeRunnerMixin:
     ) -> None:
         node.retries += 1
         node.last_error = reason
-        max_retries = self.thresholds_config.guardrails.max_retries_per_node
+        max_retries = self.ctx.thresholds_config.guardrails.max_retries_per_node
         if node.retries > max_retries:
             node.status = NodeStatus.FAILED
             save_dag_plan(plan, dag_path)
-            self.decision_logger.log(
+            self.ctx.decision_logger.log(
                 DecisionLogEntry(
                     node_id=node.id,
                     agent_role="implementer",
@@ -353,9 +344,9 @@ class NodeRunnerMixin:
                     tier2_verdict="failed_max_retries",
                 )
             )
-            self._emit_progress(
+            self.ctx.emit_progress(
                 f"[{node.id}] FAILED (exceeded max_retries_per_node={max_retries}): "
-                f"{self._truncate_inline(reason)}"
+                f"{truncate_inline(reason)}"
             )
             raise RuntimeError(
                 f"Guardrail exceeded: node '{node.id}' exceeded "
@@ -364,7 +355,7 @@ class NodeRunnerMixin:
 
         node.status = NodeStatus.PENDING
         save_dag_plan(plan, dag_path)
-        self.decision_logger.log(
+        self.ctx.decision_logger.log(
             DecisionLogEntry(
                 node_id=node.id,
                 agent_role="implementer",
@@ -374,7 +365,6 @@ class NodeRunnerMixin:
                 tier2_verdict=f"retry_{node.retries}",
             )
         )
-        self._emit_progress(
-            f"[{node.id}] retry {node.retries}/{max_retries} scheduled: "
-            f"{self._truncate_inline(reason)}"
+        self.ctx.emit_progress(
+            f"[{node.id}] retry {node.retries}/{max_retries} scheduled: {truncate_inline(reason)}"
         )

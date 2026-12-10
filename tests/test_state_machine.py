@@ -7,6 +7,7 @@ from orchestrator.harness_adapter import AgentResult
 from orchestrator.schemas import (
     DagNode,
     DagPlan,
+    DatasetInput,
     GuardrailsConfig,
     HarnessesConfig,
     McpServersConfig,
@@ -19,6 +20,7 @@ from orchestrator.schemas import (
     load_dag_plan,
 )
 from orchestrator.state_machine import OrchestratorEngine
+from orchestrator.state_machine.prepare import write_library_catalog
 
 
 def _mock_harnesses() -> HarnessesConfig:
@@ -109,9 +111,7 @@ def test_cost_budget_guardrail_exceeded(tmp_path: Path) -> None:
         repo_root=repo_root,
         workspace_dir=ws,
         harnesses_config=_mock_harnesses(),
-        thresholds_config=ThresholdsConfig(
-            guardrails=GuardrailsConfig(max_total_cost_usd=10.0)
-        ),
+        thresholds_config=ThresholdsConfig(guardrails=GuardrailsConfig(max_total_cost_usd=10.0)),
         mcp_config=McpServersConfig(),
         mode="autonomous",
         override_adapter="mock",
@@ -164,7 +164,7 @@ def test_regression_invalidation_archives_downstream(tmp_path: Path) -> None:
         return AgentResult(success=True, summary="regressed", metadata={"verdict": "regressed"})
 
     def custom_arch(role_prompt, ctx, skills, mcps):
-        if ctx.pass_name == "pass1":
+        if ctx.pass_name == "plan":
             (ws / "RESEARCH_REQUESTS.yaml").write_text(
                 "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n",
                 encoding="utf-8",
@@ -224,7 +224,7 @@ def test_regression_invalidation_archives_downstream(tmp_path: Path) -> None:
     assert len(prov_entries) >= 3
 
 
-def test_phase0_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Path) -> None:
+def test_planning_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Path) -> None:
     import base64
 
     from orchestrator.schemas import (
@@ -242,11 +242,12 @@ def test_phase0_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Pa
 
     manifest = AnalysisInput(
         analysis_name="ingest_test",
-        goal="Test agnostic Phase 0 ingestion",
+        goal="Test agnostic Planning ingestion",
         references=ReferenceSpec(
             core=[ReferenceDocument(source=str(local_pdf), notes="Core AN")],
             broad=[ReferenceDocument(source="inspire:2643451", tags=["pdg"])],
         ),
+        datasets=[DatasetInput(path="data.root")],
     )
 
     class FakeMcpClient:
@@ -328,13 +329,13 @@ def test_phase0_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Pa
     assert base64.b64decode(http_doc0["content_base64"]) == pdf_bytes
 
 
-def _write_single_node_phase0(
+def _write_single_node_planning(
     ws: Path, *, nodes: list[DagNode], analysis_name: str = "test_analysis"
 ):
     from orchestrator.schemas import save_dag_plan
 
     def arch_handler(role_prompt, ctx, skills, mcps):
-        if ctx.pass_name == "pass1":
+        if ctx.pass_name == "plan":
             (ws / "RESEARCH_REQUESTS.yaml").write_text(
                 "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n",
                 encoding="utf-8",
@@ -359,7 +360,7 @@ def test_tier2_rejected_verdict_from_review_file_triggers_retry_and_passes_feedb
 ) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     ws = tmp_path / "ws"
-    arch_handler, dp_handler = _write_single_node_phase0(
+    arch_handler, dp_handler = _write_single_node_planning(
         ws,
         nodes=[
             DagNode(
@@ -444,7 +445,7 @@ def test_tier2_rejected_verdict_from_review_file_triggers_retry_and_passes_feedb
 def test_tier2_missing_verdict_fails_closed(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     ws = tmp_path / "ws"
-    arch_handler, dp_handler = _write_single_node_phase0(
+    arch_handler, dp_handler = _write_single_node_planning(
         ws,
         nodes=[
             DagNode(
@@ -514,16 +515,18 @@ def test_cross_phase_context_handoffs(tmp_path: Path) -> None:
         references=ReferenceSpec(
             core=[ReferenceDocument(source="preindexed_core", doc_id="core1")]
         ),
+        datasets=[DatasetInput(path="data.root")],
     )
 
     def arch_handler(role_prompt, ctx, skills, mcps):
-        if ctx.pass_name == "pass1":
+        if ctx.pass_name == "plan":
             (ws / "RESEARCH_REQUESTS.yaml").write_text(
-                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n",
+                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n"
+                "data_profile_request:\n  data_paths: [data.root]\n",
                 encoding="utf-8",
             )
             return AgentResult(success=True, summary="p1")
-        captured["pass2_relevant"] = [p.name for p in ctx.relevant_files]
+        captured["synthesize_relevant"] = [p.name for p in ctx.relevant_files]
         (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
         save_dag_plan(
             DagPlan(
@@ -599,11 +602,11 @@ def test_cross_phase_context_handoffs(tmp_path: Path) -> None:
     plan = engine.run(goal=manifest.goal, analysis_input=manifest)
     assert plan.is_complete()
 
-    pass2_rel = captured["pass2_relevant"]
-    assert "ANALYSIS_INPUT.yaml" in pass2_rel
-    assert "INDEXED_REFERENCES.yaml" in pass2_rel
-    assert "RESEARCH_REQUESTS.yaml" in pass2_rel
-    assert "DATA_PROFILE.md" in pass2_rel
+    synthesize_rel = captured["synthesize_relevant"]
+    assert "ANALYSIS_INPUT.yaml" in synthesize_rel
+    assert "INDEXED_REFERENCES.yaml" in synthesize_rel
+    assert "RESEARCH_REQUESTS.yaml" in synthesize_rel
+    assert "DATA_PROFILE.md" in synthesize_rel
 
     b_impl_rel = captured["step_b_impl_relevant"]
     assert (ws / "phases" / "step_a" / "a_out.json") in b_impl_rel
@@ -629,9 +632,10 @@ def test_transcripts_and_live_progress_logging(tmp_path: Path) -> None:
     impl_calls = {"n": 0}
 
     def arch_handler(role_prompt, ctx, skills, mcps):
-        if ctx.pass_name == "pass1":
+        if ctx.pass_name == "plan":
             (ws / "RESEARCH_REQUESTS.yaml").write_text(
-                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n",
+                "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n"
+                "data_profile_request:\n  data_paths: [data.root]\n",
                 encoding="utf-8",
             )
             return AgentResult(success=True, summary="p1", input_tokens=50, output_tokens=20)
@@ -713,7 +717,7 @@ def test_transcripts_and_live_progress_logging(tmp_path: Path) -> None:
     assert plan.is_complete()
 
     log_files = sorted((ws / "logs").glob("*.log"))
-    # Phase 0: pass1 + data_profiler + pass2 (3), DAG: impl fail + impl ok + rev (3) = 6
+    # Planning: plan + data_profiler + synthesize (3), DAG: impl fail + impl ok + rev (3) = 6
     assert len(log_files) == 6
     log_texts = [p.read_text(encoding="utf-8") for p in log_files]
     failed_logs = [t for t in log_texts if "success: false" in t]
@@ -736,9 +740,9 @@ def test_transcripts_and_live_progress_logging(tmp_path: Path) -> None:
 
     joined = "\n".join(progress_lines)
     assert all(line.startswith("[") and "Z]" in line[:12] for line in progress_lines)
-    assert "Phase 0: starting" in joined
-    assert "Phase 0 fan-out:" in joined
-    assert "Phase 0 complete:" in joined
+    assert "Planning: starting" in joined
+    assert "Planning gather step:" in joined
+    assert "Planning complete:" in joined
     assert "[fit_step] -> implementer" in joined
     assert "FAILED" in joined
     assert "[log: logs/" in joined
@@ -851,13 +855,13 @@ def test_dataset_provenance_hashing_cached_and_preserves_remote_uris(
         thresholds_config=ThresholdsConfig(),
         mcp_config=McpServersConfig(),
     )
-    engine._register_data_target(str(local_data))
-    engine._register_data_target(remote_uri)
-    engine._register_data_target("data/*.root")
+    engine.ctx.register_data_target(str(local_data))
+    engine.ctx.register_data_target(remote_uri)
+    engine.ctx.register_data_target("data/*.root")
 
-    assert remote_uri in engine._data_paths
-    assert str(repo_root / "data/*.root") in engine._data_paths
-    assert local_data in engine._data_paths
+    assert remote_uri in engine.ctx.data_paths
+    assert str(repo_root / "data/*.root") in engine.ctx.data_paths
+    assert local_data in engine.ctx.data_paths
 
     mgr = GitProvenanceManager(ws, ProvenanceLogger(ws))
     for i in range(2):
@@ -880,3 +884,97 @@ def test_dataset_provenance_hashing_cached_and_preserves_remote_uris(
     for entry in prov_entries:
         assert len(entry["data_hashes"][str(local_data)]) == 64
         assert entry["data_hashes"][remote_uri] == "uri:root"
+
+
+def test_library_catalog_is_written(tmp_path: Path) -> None:
+    import json
+
+    from orchestrator.schemas import McpServerConfig
+    from orchestrator.state_machine import OrchestratorEngine
+
+    repo_root = Path(__file__).resolve().parent.parent
+    kb = McpServerConfig(
+        category="knowledgebase",
+        transport="streamable_http",
+        url="http://127.0.0.1:1/mcp",
+        read_only_tools=["list_documents"],
+    )
+
+    class FakeClient:
+        def call_tool(self, server, tool, args=None, *, node_id="x"):
+            assert tool == "list_documents"
+            return json.dumps(
+                {
+                    "count": 1,
+                    "documents": [
+                        {
+                            "name": "pdg.pdf",
+                            "title": "PDG Review",
+                            "description": "Particle properties",
+                            "pages": 12,
+                            "metadata": {"kind": "paper", "year": 2024},
+                        }
+                    ],
+                }
+            )
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=tmp_path / "ws",
+        harnesses_config=HarnessesConfig(roles={}),
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=McpServersConfig(mcpServers={"kb": kb}),
+        mcp_client=FakeClient(),
+        override_adapter="claude_code",
+    )
+    path, _ = write_library_catalog(engine.ctx)
+    text = path.read_text(encoding="utf-8")
+    assert "`pdg.pdf` — PDG Review (paper, 2024, 12 pp)" in text
+
+
+def test_role_skills_exist_on_disk_and_architect_has_planning_skill() -> None:
+    from pathlib import Path
+
+    from orchestrator.state_machine import ROLE_CAPABILITIES
+
+    root = Path(__file__).resolve().parents[1]
+    for role, caps in ROLE_CAPABILITIES.items():
+        assert "final-report" in caps["skills"], role
+        for name in caps["skills"]:
+            assert (root / "skills" / name / "SKILL.md").is_file(), (role, name)
+    assert "research-planning" in ROLE_CAPABILITIES["lead_architect"]["skills"]
+
+
+def test_data_profiler_is_skipped_when_no_data_paths_requested(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    profiler_calls: list[str] = []
+
+    def arch_handler(role_prompt, ctx, skills, mcps):
+        (ws / "RESEARCH_REQUESTS.yaml").write_text(
+            "goal: g\nliterature_queries: []\ncode_archaeology_queries: []\n"
+            "data_profile_request:\n  notes: no dataset yet\n",
+            encoding="utf-8",
+        )
+        return AgentResult(success=True, summary="p1")
+
+    def dp_handler(role_prompt, ctx, skills, mcps):
+        profiler_calls.append(ctx.node_id)
+        return AgentResult(success=True, summary="should not run")
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={"lead_architect": arch_handler, "sub_data_profiler": dp_handler},
+    )
+    assert engine.run(goal="g", stop_after="gather") is None
+    assert profiler_calls == []
+    profile = (ws / "DATA_PROFILE.md").read_text(encoding="utf-8")
+    assert profile.startswith("Status: BLOCKED —")
+    assert "no dataset yet" in profile
+    assert not list((ws / "logs").glob("*data_profile*"))

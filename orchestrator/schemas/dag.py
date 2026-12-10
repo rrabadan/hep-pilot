@@ -1,4 +1,4 @@
-"""Phase 0 Pass 2 / Execution DAG schemas (`DAG_PLAN.yaml`) and graph queries."""
+"""Planning synthesis step / Execution DAG schemas (`DAG_PLAN.yaml`) and graph queries."""
 
 from __future__ import annotations
 
@@ -37,6 +37,21 @@ class DagNode(BaseModel):
     regression_count: int = 0
     last_confidence: float | None = None
     last_error: str | None = None
+
+    @model_validator(mode="after")
+    def _normalize_deliverables(self) -> DagNode:
+        """Deliverables are relative to `phases/<id>/`; accept `phases/<id>/x` and `./x` too."""
+        prefix = f"phases/{self.id}/"
+        cleaned: list[str] = []
+        for rel in self.deliverables:
+            rel = rel.strip()
+            while rel.startswith("./"):
+                rel = rel[2:]
+            if rel.startswith(prefix):
+                rel = rel[len(prefix) :]
+            cleaned.append(rel)
+        self.deliverables = cleaned
+        return self
 
 
 class DagPlan(BaseModel):

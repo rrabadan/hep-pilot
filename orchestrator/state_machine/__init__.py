@@ -1,8 +1,9 @@
-"""Deterministic DAG state machine, Phase 0 fan-out/fan-in, and git provenance."""
+"""Deterministic DAG state machine, Planning gather/synthesize, and git provenance."""
 
 from __future__ import annotations
 
 from orchestrator.state_machine.engine import OrchestratorEngine
+from orchestrator.state_machine.planning import PlanningBlockedError
 from orchestrator.state_machine.provenance import (
     DEFAULT_WORKSPACE_GITIGNORE,
     GitProvenanceManager,
@@ -14,5 +15,6 @@ __all__ = [
     "ROLE_CAPABILITIES",
     "GitProvenanceManager",
     "OrchestratorEngine",
+    "PlanningBlockedError",
     "resolve_mcps_for_role",
 ]

@@ -207,20 +207,14 @@ def test_generic_cli_adapter_json_gemini_stats_and_error(monkeypatch, tmp_path: 
         "response": "Verdict: APPROVED",
         "stats": {
             "models": {
-                "gemini-2.5-pro": {
-                    "tokens": {"input": 1000, "candidates": 300, "thoughts": 200}
-                },
-                "gemini-2.5-flash": {
-                    "tokens": {"input": 500, "candidates": 100, "thoughts": 50}
-                },
+                "gemini-2.5-pro": {"tokens": {"input": 1000, "candidates": 300, "thoughts": 200}},
+                "gemini-2.5-flash": {"tokens": {"input": 500, "candidates": 100, "thoughts": 50}},
             }
         },
     }
     monkeypatch.setattr(
         "subprocess.run",
-        lambda cmd, **kwargs: MagicMock(
-            returncode=0, stdout=json.dumps(gemini_payload), stderr=""
-        ),
+        lambda cmd, **kwargs: MagicMock(returncode=0, stdout=json.dumps(gemini_payload), stderr=""),
     )
     cfg_gemini = RoleHarnessConfig(
         adapter="generic_cli",
@@ -451,9 +445,7 @@ def test_claude_code_adapter_headless_permissions_and_mcp_tool_scoping(
     assert cmd3.count("--strict-mcp-config") == 1
 
 
-def test_generic_cli_adapter_scoped_gemini_mcp_settings(
-    monkeypatch, tmp_path: Path
-) -> None:
+def test_generic_cli_adapter_scoped_gemini_mcp_settings(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/gemini")
     mcps = {
         "knowledgebase": McpServerConfig(
@@ -651,3 +643,54 @@ def test_adapters_capture_stderr_exit_code_and_timeout(monkeypatch, tmp_path: Pa
         assert res_to.raw_output == "partial stdout bytes"
         assert res_to.raw_stderr == "timeout stderr bytes"
         assert res_to.metadata["timed_out"] is True
+
+
+def test_claude_code_configured_add_dirs_survive_args_template(tmp_path: Path) -> None:
+    repo_dir, extra = tmp_path / "repo", tmp_path / "ref_repo"
+    repo_dir.mkdir()
+    extra.mkdir()
+    cfg = RoleHarnessConfig(
+        adapter="claude_code", add_dirs=[str(extra)], args_template=["--add-dir", "/elsewhere"]
+    )
+    cmd = ClaudeCodeAdapter(cfg).build_command(
+        prompt="p",
+        role_prompt="r",
+        mcp_json_path=None,
+        add_dirs=[repo_dir.resolve(), extra.resolve()],
+    )
+    dirs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--add-dir"]
+    assert str(repo_dir.resolve()) in dirs  # framework root is no longer suppressed
+    assert str(extra.resolve()) in dirs and "/elsewhere" in dirs
+
+
+def test_run_refuses_unreadable_local_reference_repo(tmp_path: Path) -> None:
+    from click.testing import CliRunner
+
+    from orchestrator.cli import main
+
+    repo = tmp_path / "ref"
+    repo.mkdir()
+    manifest = tmp_path / "in.yaml"
+    manifest.write_text(
+        f"goal: g\nreference_repos:\n  - url: {repo}\n    provider: local\n"
+        "datasets:\n  - path: d.root\n",
+        encoding="utf-8",
+    )
+    harnesses = tmp_path / "h.yaml"
+    harnesses.write_text(
+        "roles:\n  sub_code_archaeologist:\n    adapter: claude_code\n", encoding="utf-8"
+    )
+    res = CliRunner().invoke(
+        main,
+        [
+            "run",
+            "--input",
+            str(manifest),
+            "--harnesses",
+            str(harnesses),
+            "--workspace",
+            str(tmp_path / "ws"),
+        ],
+    )
+    assert res.exit_code != 0
+    assert "not readable by sub_code_archaeologist" in res.output

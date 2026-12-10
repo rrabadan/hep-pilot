@@ -28,6 +28,8 @@ dev = [
 
 [project.scripts]
 hep-pilot = "orchestrator.cli:main"
+hep-run = "orchestrator.hep_run:run_main"
+hep-env = "orchestrator.hep_run:env_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["orchestrator"]
