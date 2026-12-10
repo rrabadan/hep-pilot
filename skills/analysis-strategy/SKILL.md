@@ -15,14 +15,14 @@ What is searched for or measured, and the observable (a ratio to a normalisation
 ### 2. Feasibility estimate (required, with the arithmetic shown)
 Estimate the expected signal yield or sensitivity **now**, from sourced numbers, before any data exists:
 - reference yield (a related, measured channel in the core note or library) × branching-fraction ratio × efficiency ratio × any other factor;
-- every input labelled with its source (`[PDG <edition> <pdgid>]`, `[doc §…]`, or `[expert-prior: verify]` with a plausible range);
+- every input labelled with its source (`[PDG <edition> <pdgid>]`, `[doc §…]`, or `[expert-prior: verify]` with a plausible range; a named textbook method needs no source, see `[standard-method]` below);
 - the result as a range, then the **regime** it implies: observation, evidence, or upper limit.
 State what the regime changes: the figure of merit to optimise (discovery significance or expected limit), the statistical method, how much the selection can afford to cut.
 
 If a needed number is missing, look it up (use the `pdg` tool for every branching fraction, including those of the normalisation channel and of the decays that connect the two); if it still is not available, carry it as an assumption with a range. Never leave the estimate as `TBD`.
 
 ### 3. Decisions
-One short entry per decision: **choice**, the alternative(s) considered, **why**, and the source. Cover at least: signal decay mode(s), normalisation channel, blinding, figure of merit, multivariate approach, how signal and backgrounds are modelled, statistical method. A choice that rests only on your own judgement is labelled `[expert-prior: verify]` and gets a verification item; it never becomes a baseline cut.
+One short entry per decision: **choice**, the alternative(s) considered, **why**, and the source. Cover at least: signal decay mode(s), normalisation channel, blinding, figure of merit, multivariate approach, how signal and backgrounds are modelled, statistical method. A named, stable textbook method, theorem or convention (Wilks' theorem and the asymptotic formulas, the CLs construction, the Punzi figure of merit, profile-likelihood fits) is labelled `[standard-method]` and needs no source or verification item; it carries no numbers and no claim about this analysis, and choosing it for this analysis is still a decision with its own reason. A choice that rests only on your own judgement is labelled `[expert-prior: verify]` and gets a verification item; it never becomes a baseline cut.
 
 ### 4. Deviations from the core reference
 Only what changes relative to the core analysis, and why. Everything else: "unchanged, see [doc §section]". Where the core note and the reference repo disagree, say which governs and why.

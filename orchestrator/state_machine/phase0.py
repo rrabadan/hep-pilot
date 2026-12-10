@@ -10,7 +10,13 @@ from orchestrator.blocked import brief_is_blocked
 from orchestrator.schemas import AnalysisInput, load_research_requests
 from orchestrator.state_machine.context import RunContext
 from orchestrator.state_machine.prepare import prepare, write_library_catalog
-from orchestrator.state_machine.research import fanout, fanout_complete, list_briefs, pass1
+from orchestrator.state_machine.research import (
+    fanout,
+    fanout_complete,
+    list_briefs,
+    pass1,
+    report_wishlist,
+)
 from orchestrator.state_machine.roles import RoleRunner
 from orchestrator.state_machine.synthesis import synthesize
 
@@ -58,7 +64,12 @@ class Phase0Runner:
             )
 
         # The catalogue comes first: prepare skips ingesting references that are already in it.
-        catalog, catalog_names = write_library_catalog(ctx)
+        core_names = (
+            [ref.doc_id or Path(ref.source).name for ref in analysis_input.references.core]
+            if analysis_input is not None
+            else []
+        )
+        catalog, catalog_names = write_library_catalog(ctx, core_names)
         prepare_files: list[Path] = []
         repo_states = {}
         if analysis_input is not None:
@@ -92,6 +103,7 @@ class Phase0Runner:
             if resuming:
                 ctx.emit_progress("Phase 0: running the sub-agent fan-out")
             fanout(ctx, roles, goal, requests, repo_states)
+        report_wishlist(ctx)
         if stop_after == "fanout":
             ctx.emit_progress(
                 "Phase 0: stopped after the sub-agent fan-out. Review research_briefs/, then "

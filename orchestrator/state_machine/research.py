@@ -14,7 +14,7 @@ from orchestrator.schemas import (
     ResearchRequests,
     load_research_requests,
 )
-from orchestrator.state_machine.context import RunContext
+from orchestrator.state_machine.context import RunContext, truncate_inline
 from orchestrator.state_machine.prepare import repo_state_for
 from orchestrator.state_machine.roles import RoleRunner
 
@@ -31,6 +31,26 @@ def fanout_complete(ctx: RunContext) -> bool:
 def list_briefs(ctx: RunContext) -> list[Path]:
     briefs_dir = ctx.workspace_dir / "research_briefs"
     return sorted(briefs_dir.glob("*.md")) if briefs_dir.exists() else []
+
+
+def report_wishlist(ctx: RunContext) -> None:
+    """Print the scouts' `Wanted for the library` entries so you know what to index."""
+    wanted: list[str] = []
+    for brief in list_briefs(ctx):
+        if not brief.name.startswith("lit_"):
+            continue
+        in_section = False
+        for line in brief.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("## "):
+                in_section = line.lower().startswith("## wanted for the library")
+            elif in_section and line.lstrip().startswith(("-", "*")):
+                item = line.lstrip("-* ").strip()
+                if item and not item.lower().startswith("none"):
+                    wanted.append(f"{brief.stem}: {truncate_inline(item, 200)}")
+    if wanted:
+        ctx.emit_progress(f"Phase 0: scouts want {len(wanted)} paper(s) added to the library:")
+        for w in wanted:
+            ctx.emit_progress(f"  - {w}")
 
 
 def pass1(

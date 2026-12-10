@@ -15,7 +15,7 @@ Plain markdown, in this order, no preamble:
 2. **Files written:** one bullet per file, workspace-relative path, with a few words on what it holds. Write `none` if you wrote nothing.
 3. **Findings:** at most 5 bullets, the results someone must know. Cite the source for each number (`[doc_id §section]`, `[repo:path#Lstart-Lend]`, or a data profile line).
 4. **Open items:** what you could not do or verify, and what is needed to resolve it.
-5. **Claims to verify:** anything stated from your own knowledge (label `[expert-prior: verify]`) or from an unverified source. Write `none` if there are none.
+5. **Claims to verify:** anything stated from your own knowledge (label `[expert-prior: verify]`; `[standard-method]` textbook methods are exempt) or from an unverified source. Write `none` if there are none.
 
 ## Rules
 

@@ -13,16 +13,23 @@ Read `LIBRARY_CATALOG.md` first. For each topic you want answered:
 - Nothing in the catalogue plausibly covers it (an external input such as PDG values, a channel nobody indexed) → **do not** spend a scout. Add a `missing_sources` entry instead.
 - Unsure → one exploration query (empty `pinned_refs`) is fine; do not write several variants of it.
 
-Scouts may follow citations in the library (`get_references`, `get_citations`), so one exploration query can reach related papers.
+`pinned_refs` are a **starting point, not a boundary**. You choose them from titles, abstracts and the section outline of the core documents, without reading them. Scouts read the pins first, say per question whether the pins answered it, and widen the search on their own (library search, citations, up to three extra documents) when they did not. So:
+- Pin a query to the core note when the outline shows a section for it (selection, fit, systematics, backgrounds); name that section in the query.
+- For a question the core note covers only partly or not at all (statistical method, analogous channels, inputs for a surrogate expectation), still pin where you would look first, and write the query so it stands alone. Use empty `pinned_refs` only when you have no idea where it is.
+- Do not pin a document just because the title matches a keyword; an unread guess steers the scout, so say in the query why you expect the answer there.
 
-Pin a query to the core note when the answer is in it (selection, fit, systematics, backgrounds). Use empty `pinned_refs` only for questions the core note cannot answer.
+### Shape your queries: one for extraction, one per open question
+- **Extraction query** (one per section of the core note): the whole section is read once and everything it states is reported. Pin it to that document and name the section. Keep these broad; splitting a section makes several scouts re-read the same pages.
+- **Atomic query** (one per question you expect the core note to answer only partly or not at all): a single question with one or two `required_outputs`. Its main job is the library-wide search. Examples that deserve one: a systematic the note does not quantify, the choice between asymptotic formulas and toys, a mass window or trigger line for a different charmonium state, an efficiency factor the note folds into another one.
+- Do not bundle an open question into an extraction query. A scout that has a section to extract spends its effort there, and the open item gets one hurried search.
+- Rule of thumb: an extraction query has four to ten required outputs, an atomic query one or two. If an atomic query needs "and" to state its question, split it.
 
 ## 2. Keep queries neutral
 Scouts must report what the sources say, not confirm what you expect. A query states the **question and the quantities wanted**, never your expected answer.
 - Bad: "Verify the ratio B(ψ(2S)X)/B(J/ψX) is about 0.5–0.6 and that ψ(2S)→J/ψππ is the dominant background."
 - Good: "Report measured B(B→ψ(2S)X) and B(B→J/ψX) for the same X, with uncertainties and the source table."
 
-Put your own expectations in `architect_priors` (a list of strings in `RESEARCH_REQUESTS.yaml`). Scouts are not given that field. You and Pass 2 read it back when weighing what the briefs found. Label each prior `[expert-prior: verify]`, and give a query or `missing_sources` entry that would verify it. A prior never becomes a baseline cut until a source confirms it.
+Put your own expectations in `architect_priors` (a list of strings in `RESEARCH_REQUESTS.yaml`). Scouts are not given that field. You and Pass 2 read it back when weighing what the briefs found. Label each prior `[expert-prior: verify]`, and give a query or `missing_sources` entry that would verify it. A named textbook method or theorem (Wilks' theorem, the CLs construction) is `[standard-method]`: it needs no query and no `missing_sources` entry. The label never covers a number, a threshold or a claim about this analysis. A prior never becomes a baseline cut until a source confirms it.
 
 ## 3. Recognise a new topic
 The analysis may have no precedent. Treat it as new when `novel_channel: true` is set in `ANALYSIS_INPUT.yaml`, or when the goal reads like "Search for…", "Observation of…" or "First measurement of…" of a channel the library does not cover.
