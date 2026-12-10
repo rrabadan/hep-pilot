@@ -117,7 +117,12 @@ class EnvironmentManager:
                 lines += ["", "[pypi-dependencies]"]
                 for dep in self.spec.pypi_dependencies:
                     pkg, ver = _split_requirement(dep)
-                    lines.append(f'{pkg} = "{ver}"')
+                    if pkg.endswith("]") and "[" in pkg:  # `uproot[xrootd]>=5` has extras
+                        pkg, extras = pkg[:-1].split("[", 1)
+                        extra_list = ", ".join(f'"{e.strip()}"' for e in extras.split(","))
+                        lines.append(f'{pkg} = {{ version = "{ver}", extras = [{extra_list}] }}')
+                    else:
+                        lines.append(f'{pkg} = "{ver}"')
             return "\n".join(lines) + "\n"
 
         deps = [*self.spec.pypi_dependencies]
@@ -133,6 +138,14 @@ class EnvironmentManager:
         ]
         return "\n".join(lines) + "\n"
 
+    def check_tool(self) -> None:
+        """Raise `WorkspaceEnvironmentError` if the configured manager is not installed."""
+        binary = self.backend.binary
+        if shutil.which(binary) is None:
+            raise WorkspaceEnvironmentError(
+                f"environment.manager='{self.spec.manager}' but '{binary}' is not on PATH."
+            )
+
     def bootstrap(self, *, timeout_seconds: int = 1800) -> str | None:
         """Create the manifest if absent, then install/lock. Returns the lock hash.
 
@@ -141,11 +154,8 @@ class EnvironmentManager:
         """
         if not self.enabled:
             return None
+        self.check_tool()
         binary = self.backend.binary
-        if shutil.which(binary) is None:
-            raise WorkspaceEnvironmentError(
-                f"environment.manager='{self.spec.manager}' but '{binary}' is not on PATH."
-            )
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         if not self.manifest_path.exists():
             self.manifest_path.write_text(self.render_manifest(), encoding="utf-8")

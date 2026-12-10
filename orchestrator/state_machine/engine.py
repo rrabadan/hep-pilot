@@ -18,8 +18,10 @@ from orchestrator.schemas import (
     HarnessesConfig,
     McpServersConfig,
     NodeStatus,
+    ResearchRequestsError,
     ThresholdsConfig,
     load_dag_plan,
+    load_research_requests,
     save_dag_plan,
 )
 from orchestrator.state_machine.context import RunContext
@@ -99,6 +101,8 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         spec_path = self.ctx.workspace_dir / "METHODOLOGY_SPEC.md"
 
         try:
+            if not planning_only:  # fail before Planning spends money, not after
+                self._check_environment_tool(analysis_input)
             if not (resume and dag_path.exists() and spec_path.exists()):
                 self.ctx.emit_progress(
                     f"Planning: starting (mode={self.ctx.mode}, workspace={self.ctx.workspace_dir})"
@@ -114,7 +118,14 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                     return None
                 plan = load_dag_plan(dag_path)
             else:
+                if stop_after:  # Planning is skipped, so there is nothing to stop after
+                    self.ctx.emit_progress(
+                        f"Planning is already complete (DAG_PLAN.yaml exists); stopping before "
+                        f"DAG execution because --stop-after {stop_after} was given."
+                    )
+                    return None
                 plan = load_dag_plan(dag_path)
+                self._register_data_targets(analysis_input)
                 approved_count = sum(1 for n in plan.nodes if n.status == NodeStatus.APPROVED)
                 self.ctx.emit_progress(
                     f"Resuming DAG '{plan.analysis_name}' "
@@ -144,6 +155,29 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
             return final_plan
         finally:
             self.ctx.telemetry.shutdown()
+
+    def _check_environment_tool(self, analysis_input: AnalysisInput | None) -> None:
+        """Fail early if the configured environment manager (pixi or uv) is not installed."""
+        if analysis_input is None:
+            return
+        env_mgr = EnvironmentManager(self.ctx.workspace_dir, analysis_input.environment)
+        if env_mgr.enabled:
+            env_mgr.check_tool()
+
+    def _register_data_targets(self, analysis_input: AnalysisInput | None) -> None:
+        """Record the datasets for provenance when Planning is skipped (a resumed run)."""
+        if analysis_input is not None:
+            for ds in analysis_input.datasets:
+                self.ctx.register_data_target(ds.path)
+        req_path = self.ctx.workspace_dir / "RESEARCH_REQUESTS.yaml"
+        if req_path.exists():
+            try:
+                for p in load_research_requests(req_path).data_profile_request.data_paths:
+                    self.ctx.register_data_target(p)
+            except ResearchRequestsError as exc:
+                self.ctx.emit_progress(
+                    f"Data paths from RESEARCH_REQUESTS.yaml not recorded: {exc}"
+                )
 
     def _bootstrap_environment(self, analysis_input: AnalysisInput | None) -> None:
         """Create/refresh the analysis environment before any node runs (idempotent).

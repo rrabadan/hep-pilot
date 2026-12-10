@@ -7,7 +7,9 @@ from pathlib import Path
 
 import click
 
+from orchestrator.environment import WorkspaceEnvironmentError
 from orchestrator.schemas import (
+    ResearchRequestsError,
     load_analysis_input,
     load_dag_plan,
     load_harnesses_config,
@@ -187,6 +189,9 @@ def run_cmd(
 ) -> None:
     """Run Planning research and the deterministic DAG execution loop."""
     analysis_input = load_analysis_input(input_path) if input_path is not None else None
+    snapshot = workspace / "ANALYSIS_INPUT.yaml"
+    if analysis_input is None and resume and snapshot.is_file():
+        analysis_input = load_analysis_input(snapshot)  # resume without --input: reuse the snapshot
     effective_goal = goal or (analysis_input.goal if analysis_input is not None else None)
     if not effective_goal:
         raise click.UsageError("Provide --goal and/or --input <ANALYSIS_INPUT.yaml>.")
@@ -235,8 +240,10 @@ def run_cmd(
             click.echo(f"  - {blocker}", err=True)
         click.echo("Use --allow-blocked to continue anyway.", err=True)
         raise SystemExit(2) from exc
-    except ValueError as exc:  # e.g. an invalid hand-edited RESEARCH_REQUESTS.yaml
+    except ResearchRequestsError as exc:  # an invalid hand-edited RESEARCH_REQUESTS.yaml
         raise click.ClickException(f"Invalid Planning input: {exc}") from exc
+    except WorkspaceEnvironmentError as exc:
+        raise click.ClickException(f"Analysis environment: {exc}") from exc
 
     if plan is None:  # stopped early via --stop-after
         click.echo(

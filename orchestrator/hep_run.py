@@ -45,7 +45,7 @@ def _node_id() -> str:
 
 def _phase_dir(workspace: Path, node_id: str) -> Path:
     """Working directory for commands: the node's phase dir (inside the workspace)."""
-    if not node_id or node_id == "planning":
+    if not node_id or _is_planning_id(node_id):
         return workspace
     target = (workspace / "phases" / node_id).resolve()
     if workspace != target and workspace not in target.parents:
@@ -54,8 +54,13 @@ def _phase_dir(workspace: Path, node_id: str) -> Path:
     return target
 
 
+def _is_planning_id(node_id: str) -> bool:
+    """Planning turns (`planning`, `planning_data_profile`, ...) run at the workspace level."""
+    return node_id == "planning" or node_id.startswith("planning_")
+
+
 def _log_path(workspace: Path, node_id: str) -> Path:
-    if node_id and node_id != "planning":
+    if node_id and not _is_planning_id(node_id):
         return workspace / "phases" / node_id / "commands.jsonl"
     return workspace / "logs" / "commands.jsonl"  # /logs/ is git-excluded
 

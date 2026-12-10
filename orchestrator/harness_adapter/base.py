@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,8 +30,14 @@ class WorkspaceContext:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def build_hep_env(ctx: WorkspaceContext) -> dict[str, str]:
-    """Variables `hep-run` / `hep-env` read, plus this interpreter's bin dir on PATH."""
+def build_hep_env(
+    ctx: WorkspaceContext, base_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Variables `hep-run` / `hep-env` read, plus this interpreter's bin dir on PATH.
+
+    `base_env` is the environment the agent will get (default: this process's); PATH is
+    extended from it, so a PATH set in a role's `env:` is kept.
+    """
     env = {
         "HEP_ROLE": ctx.role_name,
         "HEP_WORKSPACE": str(ctx.workspace_dir.resolve()),
@@ -41,7 +47,7 @@ def build_hep_env(ctx: WorkspaceContext) -> dict[str, str]:
     if isinstance(limit, int) and limit > 0:
         env["HEP_MAX_COMMAND_SECONDS"] = str(limit)
     bin_dir = str(Path(sys.executable).parent)
-    path = os.environ.get("PATH", "")
+    path = (os.environ if base_env is None else base_env).get("PATH", "")
     if bin_dir not in path.split(os.pathsep):
         env["PATH"] = bin_dir + (os.pathsep + path if path else "")
     return env

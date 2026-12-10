@@ -94,8 +94,16 @@ def capture_repo_state(path: Path, requested_ref: str | None = None) -> RepoStat
         state.dirty_files = [line[3:] for line in changed.splitlines()[:_MAX_DIRTY_FILES]]
         state.dirty = bool(changed.strip())
         if requested_ref:
-            state.ref_matches = requested_ref == state.branch or state.commit.startswith(
-                requested_ref
+            try:  # a branch, tag or other ref that points at HEAD
+                resolved = _git(
+                    path, "rev-parse", "--verify", "--quiet", f"{requested_ref}^{{commit}}"
+                )
+            except RuntimeError:
+                resolved = ""
+            state.ref_matches = (
+                resolved == state.commit
+                if resolved
+                else requested_ref == state.branch or state.commit.startswith(requested_ref)
             )
     except FileNotFoundError:
         state.error = "git is not installed"

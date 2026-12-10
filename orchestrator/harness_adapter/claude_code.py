@@ -134,7 +134,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         )
         env = os.environ.copy()
         env.update(self.config.env)
-        env.update(build_hep_env(workspace_context))
+        env.update(build_hep_env(workspace_context, env))
         env["HEP_ALLOW_INTERNAL_SUBAGENTS"] = "1" if self.config.allow_internal_subagents else "0"
 
         repo_resolved = workspace_context.repo_root.resolve()

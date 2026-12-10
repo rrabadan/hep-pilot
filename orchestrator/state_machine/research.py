@@ -194,10 +194,14 @@ def gather_evidence(
                 )
             )
     ctx.check_budget()
+    return brief_files
+
+
+def mark_gather_complete(ctx: RunContext) -> None:
+    """Record that the gather step finished with no BLOCKED output, so `--resume` can reuse it."""
     marker = ctx.workspace_dir / GATHER_MARKER
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("gather step finished\n", encoding="utf-8")
-    return brief_files
 
 
 def write_empty_data_profile(ctx: RunContext, notes: str) -> None:

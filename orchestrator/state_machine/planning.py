@@ -14,6 +14,7 @@ from orchestrator.state_machine.research import (
     gather_complete,
     gather_evidence,
     list_briefs,
+    mark_gather_complete,
     plan_research,
     report_wishlist,
 )
@@ -105,6 +106,9 @@ class PlanningRunner:
             if resuming:
                 ctx.emit_progress("Planning: running the sub-agent gather step")
             gather_evidence(ctx, roles, goal, requests, repo_states)
+            # A BLOCKED output must be gathered again once its inputs are fixed.
+            if not self._blockers(has_datasets):
+                mark_gather_complete(ctx)
         report_wishlist(ctx)
         if stop_after == "gather":
             ctx.emit_progress(
@@ -135,8 +139,8 @@ class PlanningRunner:
         )
         return dest
 
-    def _check_blocked_inputs(self, *, has_datasets: bool, allow_blocked: bool) -> None:
-        """Refuse to synthesize while a sub-agent output is marked BLOCKED."""
+    def _blockers(self, has_datasets: bool) -> list[str]:
+        """Sub-agent outputs that are marked BLOCKED."""
         ws = self.ctx.workspace_dir
         scanned = list_briefs(self.ctx)
         if has_datasets:  # an empty profile is expected, not a blocker, without datasets
@@ -146,6 +150,11 @@ class PlanningRunner:
             marker = brief_is_blocked(path) if path.exists() else None
             if marker:
                 blockers.append(f"{path.relative_to(ws)}: {marker}")
+        return blockers
+
+    def _check_blocked_inputs(self, *, has_datasets: bool, allow_blocked: bool) -> None:
+        """Refuse to synthesize while a sub-agent output is marked BLOCKED."""
+        blockers = self._blockers(has_datasets)
         if blockers and not allow_blocked:
             self.ctx.emit_progress(
                 f"Planning blocked: {len(blockers)} sub-agent output(s) marked BLOCKED; "

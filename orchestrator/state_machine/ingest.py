@@ -140,7 +140,7 @@ def ingest_references(
                 IndexedReference(
                     source=ref.source,
                     tier=tier,  # type: ignore[arg-type]
-                    doc_id=ref.doc_id or (local_path.name if local_path else ref.source),
+                    doc_id=ref.doc_id or (local_path or Path(ref.source)).name,
                     status="pre_indexed",
                     sha256=sha256_file(local_path) if local_path else None,
                     notes=ref.notes,

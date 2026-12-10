@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 # ---------------------------------------------------------------------------
 # Per-Analysis Input Manifest (`ANALYSIS_INPUT.yaml`) & Indexed Refs
@@ -211,18 +211,25 @@ class ResearchRequests(BaseModel):
     architect_priors: list[str] = Field(default_factory=list)
 
 
+class ResearchRequestsError(ValueError):
+    """RESEARCH_REQUESTS.yaml is not valid YAML or does not match the schema."""
+
+
 _PLAIN_SCALAR_LINE = re.compile(r"^(\s*(?:-\s+)?[A-Za-z_][\w-]*:\s+)([^\s\"'\[{|>&*!%@`#].*)$")
+# A bare list item that is prose, not a `key: value` mapping item.
+_PLAIN_LIST_ITEM = re.compile(r"^(\s*-\s+)(?![A-Za-z_][\w-]*:\s)([^\s\"'\[{|>&*!%@`#-].*)$")
 
 
 def _quote_ambiguous_scalars(text: str) -> str:
     """Double-quote single-line plain values containing `: ` or ` #` (invalid unquoted YAML).
 
-    Agents often write free text such as `hint: PDG [expert-prior: verify]`; the inner `: `
-    makes it a YAML syntax error. Only applied as a fallback after a failed parse.
+    Agents often write free text such as `hint: PDG [expert-prior: verify]` (or a list item
+    like `- Expect ~5 fb: [expert-prior: verify]`); the inner `: ` makes it a YAML syntax
+    error. Only applied as a fallback after a failed parse.
     """
     out: list[str] = []
     for line in text.splitlines():
-        m = _PLAIN_SCALAR_LINE.match(line)
+        m = _PLAIN_SCALAR_LINE.match(line) or _PLAIN_LIST_ITEM.match(line)
         if m and (": " in m.group(2) or " #" in m.group(2)):
             value = m.group(2).replace("\\", "\\\\").replace('"', '\\"')
             line = f'{m.group(1)}"{value}"'
@@ -239,8 +246,11 @@ def load_research_requests(path: Path) -> ResearchRequests:
         try:
             raw = yaml.safe_load(_quote_ambiguous_scalars(text)) or {}
         except yaml.YAMLError as exc:
-            raise ValueError(f"{path.name} is not valid YAML: {exc}") from exc
-    return ResearchRequests.model_validate(raw)
+            raise ResearchRequestsError(f"{path.name} is not valid YAML: {exc}") from exc
+    try:
+        return ResearchRequests.model_validate(raw)
+    except ValidationError as exc:
+        raise ResearchRequestsError(f"{path.name} does not match the schema: {exc}") from exc
 
 
 def save_research_requests(req: ResearchRequests, path: Path) -> None:
