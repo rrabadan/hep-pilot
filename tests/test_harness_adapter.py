@@ -77,6 +77,23 @@ def test_claude_code_adapter_command_and_json_parse(monkeypatch, tmp_path: Path)
     assert "--append-system-prompt" in captured_cmd
 
 
+def test_claude_code_adapter_failed_turn_keeps_cost_and_reason(monkeypatch, tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter(RoleHarnessConfig(adapter="claude_code", command="claude"))
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude")
+    payload = {"is_error": True, "result": "You've hit your limit", "total_cost_usd": 0.57}
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda cmd, **kw: MagicMock(returncode=1, stdout=json.dumps(payload), stderr=""),
+    )
+    ctx = WorkspaceContext(
+        goal="g", workspace_dir=tmp_path, repo_root=tmp_path, role_name="implementer"
+    )
+    res = adapter.run_agent("role", ctx, [], {})
+    assert res.success is False
+    assert res.cost_usd == 0.57
+    assert "hit your limit" in (res.error or "")
+
+
 def test_claude_code_adapter_missing_binary(monkeypatch, tmp_path: Path) -> None:
     cfg = RoleHarnessConfig(adapter="claude_code", command="nonexistent-claude")
     adapter = ClaudeCodeAdapter(cfg)

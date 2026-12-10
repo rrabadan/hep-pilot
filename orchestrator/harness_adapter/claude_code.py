@@ -184,13 +184,22 @@ class ClaudeCodeAdapter(HarnessAdapter):
         stdout_text = _coerce_subprocess_text(proc.stdout)
         stderr_text = _coerce_subprocess_text(proc.stderr)
         if proc.returncode != 0:
+            # The JSON result is still printed on failure (e.g. a usage limit): keep its cost
+            # and its message, so the spend is counted and the reason is visible.
+            parsed = _parse_claude_json_output(stdout_text, duration, self.estimate_cost)
+            from_json = parsed.metadata.get("usage_source") == "parsed_json"
+            reason = (parsed.error if from_json else None) or stderr_text.strip()
             return AgentResult(
                 success=False,
-                summary=f"Claude Code exited with code {proc.returncode}",
+                summary=f"Claude Code exited with code {proc.returncode}"
+                + (f": {reason}" if reason else ""),
+                input_tokens=parsed.input_tokens if from_json else 0,
+                output_tokens=parsed.output_tokens if from_json else 0,
+                cost_usd=parsed.cost_usd if from_json else 0.0,
                 duration_seconds=duration,
                 raw_output=stdout_text,
                 raw_stderr=stderr_text,
-                error=stderr_text.strip() or f"Exit code {proc.returncode}",
+                error=reason or f"Exit code {proc.returncode}",
                 metadata={"returncode": proc.returncode},
             )
 
