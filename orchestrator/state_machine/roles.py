@@ -115,6 +115,10 @@ class RoleInvocationMixin:
             return f"<transcript unavailable: {exc.__class__.__name__}>"
 
     def _invoke_role(self, role_name: str, ctx: WorkspaceContext) -> AgentResult:
+        ctx.metadata.setdefault(
+            "max_command_seconds",
+            self.thresholds_config.guardrails.max_local_command_seconds,
+        )
         adapter = self._adapter_for(role_name)
         adapter_name = self.override_adapter or adapter.config.adapter
         role_prompt = self._load_role_prompt(role_name)

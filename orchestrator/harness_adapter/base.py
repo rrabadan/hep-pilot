@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -26,6 +28,23 @@ class WorkspaceContext:
     open_tickets: list[RegressionTicket] = field(default_factory=list)
     retry_feedback: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def build_hep_env(ctx: WorkspaceContext) -> dict[str, str]:
+    """Variables `hep-run` / `hep-env` read, plus this interpreter's bin dir on PATH."""
+    env = {
+        "HEP_ROLE": ctx.role_name,
+        "HEP_WORKSPACE": str(ctx.workspace_dir.resolve()),
+        "HEP_NODE_ID": ctx.node_id,
+    }
+    limit = ctx.metadata.get("max_command_seconds")
+    if isinstance(limit, int) and limit > 0:
+        env["HEP_MAX_COMMAND_SECONDS"] = str(limit)
+    bin_dir = str(Path(sys.executable).parent)
+    path = os.environ.get("PATH", "")
+    if bin_dir not in path.split(os.pathsep):
+        env["PATH"] = bin_dir + (os.pathsep + path if path else "")
+    return env
 
 
 @dataclass

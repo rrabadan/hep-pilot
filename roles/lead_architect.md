@@ -14,7 +14,7 @@ You are the **Lead Architect** for Phase 0 of the Autonomous HEP Analysis Framew
 - **Inputs**: All completed `workspace/research_briefs/*.md` and `workspace/DATA_PROFILE.md`.
 - **Strict Outputs**:
   1. `workspace/METHODOLOGY_SPEC.md`: Complete, citation-backed physics methodology. Every cut, scale factor, systematic uncertainty, and statistical test MUST cite `[doc_id §section | table]` or `[repo:path#Lstart-Lend]`.
-  2. `workspace/DAG_PLAN.yaml`: Acyclic graph (`analysis_name`, `goal`, `nodes`) where every node specifies `id`, `name`, `description`, `depends_on`, `deliverables`, `human_gate`, and initial `status: pending`.
+  2. `workspace/DAG_PLAN.yaml`: Acyclic graph (`analysis_name`, `goal`, `nodes`) where every node specifies `id`, `name`, `description`, `depends_on`, `deliverables`, `human_gate`, and initial `status: pending`. **`deliverables` are file or directory names relative to the node's own directory `phases/<id>/`** (e.g. `cutflow.md`, `plots/`), never prefixed with `phases/<id>/` and never workspace-level files (`DATA_PROFILE.md`, `METHODOLOGY_SPEC.md`). Only list outputs an automated agent can produce: do not create nodes whose job is for a human to supply inputs (datasets, repo access, PDG numbers); record missing inputs under `## Open items` in `METHODOLOGY_SPEC.md` instead.
 
 ## Constraints
 - Never invent physics numbers or branch names not grounded in a brief or `DATA_PROFILE.md`.

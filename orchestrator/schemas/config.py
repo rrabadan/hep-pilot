@@ -26,6 +26,7 @@ class RoleHarnessConfig(BaseModel):
     allow_internal_subagents: bool = False
     permission_mode: str | None = None
     allowed_tools: list[str] = Field(default_factory=list)
+    add_dirs: list[str] = Field(default_factory=list)  # extra readable dirs (claude_code)
     strict_mcp_config: bool = False
     mcp_settings_path: str | None = None
     timeout_seconds: int = 300
@@ -60,6 +61,7 @@ class GuardrailsConfig(BaseModel):
     max_regressions_per_node: int = 3
     max_total_cost_usd: float = 25.0
     max_parallel_subagents: int = 4
+    max_local_command_seconds: int = 1800
 
 
 class ThresholdsConfig(BaseModel):

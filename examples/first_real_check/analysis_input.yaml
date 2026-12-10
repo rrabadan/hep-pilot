@@ -1,0 +1,27 @@
+# EDIT every value marked <...>.
+analysis_name: first_real_check
+goal: "Search for the B0 to Psi(2S)omega(-> pi+ pi- pi0) decay."
+
+references:
+  core:
+    - source: "/home/rrabadan/Downloads/Bds2Jpsieta_omega_v0r1.pdf"
+      kind: "internal_note"            # internal_note | paper
+      tags: ["baseline"]
+      notes: "selection, fit, systematics"
+#  broad:
+#    - source: "/ABS/PATH/TO/other_paper.pdf"
+#      kind: "paper"
+#      notes: "<what to take from it>"
+
+reference_repos:
+  - url: "/home/rrabadan/work/LHCb/RD/omegamumu"   # local clone, see RUNBOOK step 3
+    provider: "local"
+    ref: "feat/classification"
+    focus: ["<selection/>", "mva classification"]
+    notes: "Incomplete rep for B0 to omega(-> pi+ pi- pi0)mu+mu-"
+
+environment:
+  manager: pixi
+  channels: [conda-forge]
+  dependencies: ["python>=3.12,<3.14", "numpy", "scipy", "matplotlib", "pyyaml"]
+  pypi_dependencies: ["uproot>=5", "awkward>=2", "hist"]

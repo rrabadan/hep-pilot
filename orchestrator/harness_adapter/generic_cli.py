@@ -19,6 +19,7 @@ from orchestrator.harness_adapter.base import (
     HarnessAdapter,
     WorkspaceContext,
     build_agent_prompt,
+    build_hep_env,
 )
 from orchestrator.harness_adapter.output_parsers import (
     _coerce_subprocess_text,
@@ -130,8 +131,7 @@ class GenericCLIAdapter(HarnessAdapter):
         )
         env = os.environ.copy()
         env.update(self.config.env)
-        env["HEP_ROLE"] = workspace_context.role_name
-        env["HEP_WORKSPACE"] = str(workspace_context.workspace_dir)
+        env.update(build_hep_env(workspace_context))
         env["HEP_ALLOW_INTERNAL_SUBAGENTS"] = "1" if self.config.allow_internal_subagents else "0"
 
         with tempfile.TemporaryDirectory() as tmpdir:

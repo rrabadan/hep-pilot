@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "treeref": {
+      "category": "knowledgebase",
+      "access": "read_write",
+      "transport": "streamable_http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "read_only_tools": [
+        "list_documents",
+        "search_tree",
+        "get_document",
+        "get_document_structure",
+        "get_page_content",
+        "get_references",
+        "get_citations",
+        "indexing_status"
+      ],
+      "ingest_tool": "ingest_documents",
+      "description": "TreeRef (PageIndex) literature store in ../treeref. request_indexing, ingest_documents and reload_library are deliberately NOT read-only tools."
+    }
+  }
+}

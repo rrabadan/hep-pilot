@@ -7,6 +7,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from orchestrator.environment import EnvironmentManager
 from orchestrator.harness_adapter import (
     WorkspaceContext,
 )
@@ -55,6 +56,19 @@ class Phase0Mixin:
         input_path = self.workspace_dir / "ANALYSIS_INPUT.yaml"
         save_analysis_input(analysis_input, input_path)
         written.append(input_path)
+
+        env_mgr = EnvironmentManager(self.workspace_dir, analysis_input.environment)
+        if env_mgr.enabled:
+            self._emit_progress(
+                f"Phase 0 pre-flight: bootstrapping {analysis_input.environment.manager} "
+                f"environment in {self.workspace_dir}..."
+            )
+            env_mgr.bootstrap()
+            written.extend(
+                p
+                for p in (env_mgr.manifest_path, self.workspace_dir / env_mgr.backend.lock)
+                if p.exists()
+            )
 
         for ds in analysis_input.datasets:
             self._register_data_target(ds.path)

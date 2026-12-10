@@ -145,3 +145,20 @@ def test_e2e_cli_quiet_suppresses_stderr_progress(tmp_path: Path) -> None:
     summary = json.loads(res.stdout)
     assert summary["complete"] is True
     assert any((ws / "logs").glob("*.log"))
+
+
+def test_phase0_only_then_resume(tmp_path: Path) -> None:
+    ws = tmp_path / "p0_ws"
+    runner = CliRunner()
+    base = ["run", "--goal", "Z peak", "--adapter", "mock", "--workspace", str(ws)]
+    res = runner.invoke(main, [*base, "--phase0-only"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["complete"] is False
+    assert (ws / "METHODOLOGY_SPEC.md").is_file() and (ws / "DAG_PLAN.yaml").is_file()
+    plan = load_dag_plan(ws / "DAG_PLAN.yaml")
+    assert all(n.status == NodeStatus.PENDING for n in plan.nodes)
+    assert not (ws / "phases").exists() or not any((ws / "phases").iterdir())
+
+    res = runner.invoke(main, [*base, "--resume"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["complete"] is True

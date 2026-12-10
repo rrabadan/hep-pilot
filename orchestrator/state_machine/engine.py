@@ -150,8 +150,13 @@ class OrchestratorEngine(RoleInvocationMixin, Phase0Mixin, NodeRunnerMixin, Regr
         analysis_input: AnalysisInput | None = None,
         resume: bool = False,
         approved_gates: set[str] | None = None,
+        phase0_only: bool = False,
     ) -> DagPlan:
-        """Execute Phase 0 (unless resuming an existing DAG) and the deterministic DAG loop."""
+        """Execute Phase 0 (unless resuming an existing DAG) and the deterministic DAG loop.
+
+        With `phase0_only`, stop once Phase 0 has produced the plan; a later `--resume`
+        run executes the DAG nodes.
+        """
         approved_gate_set = approved_gates or set()
         dag_path = self.workspace_dir / "DAG_PLAN.yaml"
         spec_path = self.workspace_dir / "METHODOLOGY_SPEC.md"
@@ -170,6 +175,13 @@ class OrchestratorEngine(RoleInvocationMixin, Phase0Mixin, NodeRunnerMixin, Regr
                     f"Resuming DAG '{plan.analysis_name}' "
                     f"({approved_count}/{len(plan.nodes)} nodes approved)"
                 )
+
+            if phase0_only:
+                self._emit_progress(
+                    f"Phase 0 complete ({len(plan.nodes)} nodes planned); stopping before DAG "
+                    f"execution. Review the workspace, then re-run with --resume."
+                )
+                return plan
 
             if resume and approved_gate_set:
                 for node in plan.nodes:

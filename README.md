@@ -125,6 +125,27 @@ During Phase 0 Pre-Flight (`_run_phase0_prepare`), the orchestrator:
 2. If an enabled `knowledgebase` MCP server defines `ingest_tool` (e.g., `ingest_documents`), invokes it once before research fan-out following the formal [`docs/knowledgebase_contract.md`](docs/knowledgebase_contract.md) wire contract—passing local paths directly over `stdio`, auto-encoding local PDFs as `filename` + `content_base64` over `streamable_http`/`sse`, and passing `inspire:`/`arxiv:`/`https://` IDs/URLs directly. If no `ingest_tool` is configured, all references are assumed to exist in the knowledgebase already.
 3. Writes resolved `doc_id`s, statuses, and local SHA-256 hashes to `workspace/INDEXED_REFERENCES.yaml`, and passes both `ANALYSIS_INPUT.yaml` and `INDEXED_REFERENCES.yaml` to `Lead Architect Pass 1` so read-only sub-agents query only verified targets.
 
+### Analysis Environment (workspace root, `hep-run`, `hep-env`)
+
+Set `environment:` in `ANALYSIS_INPUT.yaml` to give the analysis its own reproducible runtime (default `manager: none`):
+
+```yaml
+environment:
+  manager: pixi            # pixi | uv | none
+  channels: [conda-forge]
+  dependencies: ["python>=3.12,<3.14", "numpy"]
+  pypi_dependencies: ["uproot>=5"]
+```
+
+Phase 0 pre-flight creates the standard project files at the workspace root (`pixi.toml` + `pixi.lock` + `.pixi/`, or `pyproject.toml` + `uv.lock` + `.venv/`) and installs them, so `cd <workspace> && pixi shell` works by hand; an existing manifest is never overwritten, so `--resume` keeps packages agents added. The workspace is its own git repo: the manifest and lock are committed, the materialized `.pixi/` or `.venv/` is not, and each `provenance.jsonl` entry records `env_lock_hash`.
+
+Agents use two wrappers (the orchestrator puts them on `PATH` and sets `HEP_WORKSPACE`, `HEP_NODE_ID`, `HEP_ROLE`, `HEP_MAX_COMMAND_SECONDS`):
+
+- `hep-run [--timeout S] <cmd...>`: runs `<cmd>` in the locked environment inside `phases/<node>/`, kills it after the timeout (default `guardrails.max_local_command_seconds`), and appends an audit record to `phases/<node>/commands.jsonl`.
+- `hep-env add [--pypi] <pkg...>`: adds packages and updates the lock.
+
+The default `implementer` is restricted to `Bash(hep-run:*)` and `Bash(hep-env:*)` via `allowed_tools`. This is an audit layer, **not a sandbox**: commands run as your user.
+
 ### Harnesses (`config/harnesses.yaml`)
 
 Maps each of the 6 roles (`lead_architect`, `sub_literature_scout`, `sub_code_archaeologist`, `sub_data_profiler`, `implementer`, `adversarial_reviewer`) to an adapter (`claude_code`, `generic_cli`, or `mock`), model, CLI arguments, timeout, and token pricing. Assign `implementer` and `adversarial_reviewer` to different model families to avoid correlated blind spots.
@@ -167,3 +188,4 @@ For offline demos without external installations, use `--mcp-config examples/z_m
 ## Planned TODOs
 
 - **Async Batch / Grid Job Handoff (`JOB_HANDLE.yaml` / `awaiting_job`):** Add deterministic polling of long-running Slurm/HTCondor/PanDA/CRAB jobs in `orchestrator/state_machine/` via `McpToolClient` so `implementer` can hand off production jobs without keeping an LLM session open.
+- **Shared Runtime Image (CVMFS / grid):** Let the workspace `pixi.lock` drive an image built by user CI and published to `unpacked.cern.ch`, with image tag derived from the lock hash. Add an `environment.image` / `environment.publish` manifest block, pluggable `bwrap`/`apptainer` sandbox backends for `hep-run`, and a pre-submit check that the image for the current lock exists on CVMFS before grid/Condor jobs are submitted.

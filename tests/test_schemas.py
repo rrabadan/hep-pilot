@@ -269,3 +269,15 @@ def test_parse_review_verdict_variants(tmp_path: Path) -> None:
     for content, expected in cases:
         review.write_text(content, encoding="utf-8")
         assert parse_review_verdict(review) == expected
+
+
+def test_dag_node_deliverables_accept_phase_prefixed_paths() -> None:
+    from orchestrator.schemas import DagNode
+
+    node = DagNode(
+        id="p2_sel",
+        name="n",
+        description="d",
+        deliverables=["phases/p2_sel/cutflow.md", "./plots/", "phases/other/x.md", "a.py"],
+    )
+    assert node.deliverables == ["cutflow.md", "plots/", "phases/other/x.md", "a.py"]

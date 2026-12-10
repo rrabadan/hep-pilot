@@ -190,6 +190,7 @@ class ProvenanceEntry(BaseModel):
     git_commit: str
     data_hashes: dict[str, str] = Field(default_factory=dict)
     artifact_hashes: dict[str, str] = Field(default_factory=dict)
+    env_lock_hash: str | None = None
     command: str
     status: str
 

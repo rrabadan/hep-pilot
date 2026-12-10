@@ -30,6 +30,49 @@ def main() -> None:
     """Harness-Agnostic Autonomous HEP Analysis Orchestrator."""
 
 
+def _inside(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _check_agent_access(
+    harnesses_cfg: object,
+    analysis_input: object,
+    repo_root: Path,
+    adapter_override: str | None,
+) -> None:
+    """Fail fast if `claude_code` agents could not read the configured local reference repos."""
+
+    def uses_claude(role_cfg: object) -> bool:
+        return (adapter_override or role_cfg.adapter) == "claude_code"  # type: ignore[attr-defined]
+
+    roles = harnesses_cfg.roles  # type: ignore[attr-defined]
+    for name, role_cfg in roles.items():
+        if not uses_claude(role_cfg):
+            continue
+        for raw in role_cfg.add_dirs:
+            if not Path(raw).expanduser().is_dir():
+                raise click.UsageError(f"harnesses.yaml: {name}.add_dirs path not found: {raw}")
+
+    archaeologist = roles.get("sub_code_archaeologist")
+    if analysis_input is None or archaeologist is None or not uses_claude(archaeologist):
+        return
+    readable = [repo_root.resolve()] + [
+        Path(d).expanduser().resolve() for d in archaeologist.add_dirs
+    ]
+    for repo in analysis_input.reference_repos:  # type: ignore[attr-defined]
+        if repo.provider != "local":
+            continue
+        p = Path(repo.url).expanduser()
+        p = (p if p.is_absolute() else repo_root / p).resolve()
+        if not p.is_dir():
+            raise click.UsageError(f"reference_repos: local repo not found: {repo.url}")
+        if not any(_inside(p, r) for r in readable):
+            raise click.UsageError(
+                f"reference repo {p} is not readable by sub_code_archaeologist: add it to "
+                "`add_dirs` for that role in harnesses.yaml."
+            )
+
+
 @main.command("run")
 @click.option("--goal", default=None, help="Scientific analysis goal description.")
 @click.option(
@@ -85,6 +128,11 @@ def main() -> None:
     help="Node ID(s) whose human_gate is approved when resuming.",
 )
 @click.option(
+    "--phase0-only",
+    is_flag=True,
+    help="Stop after Phase 0 (research, spec, DAG plan); continue later with --resume.",
+)
+@click.option(
     "--benchmark-defect",
     is_flag=True,
     help="In mock mode, inject an upstream mass-window defect to test regression routing.",
@@ -106,6 +154,7 @@ def run_cmd(
     adapter: str | None,
     resume: bool,
     approve_gates: tuple[str, ...],
+    phase0_only: bool,
     benchmark_defect: bool,
     quiet: bool,
 ) -> None:
@@ -125,6 +174,9 @@ def run_cmd(
     harnesses_cfg = load_harnesses_config(harnesses_path)
     thresholds_cfg = load_thresholds_config(thresholds_path)
     mcp_cfg = load_mcp_servers_config(mcp_path)
+    _check_agent_access(
+        harnesses_cfg, analysis_input, repo_root, adapter.lower() if adapter else None
+    )
 
     engine = OrchestratorEngine(
         repo_root=repo_root,
@@ -143,6 +195,7 @@ def run_cmd(
         analysis_input=analysis_input,
         resume=resume,
         approved_gates=set(approve_gates),
+        phase0_only=phase0_only,
     )
 
     summary = {

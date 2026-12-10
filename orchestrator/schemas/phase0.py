@@ -49,6 +49,15 @@ class DatasetInput(BaseModel):
     notes: str = ""
 
 
+class EnvironmentSpec(BaseModel):
+    """Per-analysis runtime environment (`workspace/env/`), bootstrapped in Phase 0."""
+
+    manager: Literal["none", "pixi", "uv"] = "none"
+    channels: list[str] = Field(default_factory=lambda: ["conda-forge"])
+    dependencies: list[str] = Field(default_factory=lambda: ["python>=3.12,<3.14"])
+    pypi_dependencies: list[str] = Field(default_factory=list)
+
+
 class AnalysisInput(BaseModel):
     """Per-analysis input manifest (`ANALYSIS_INPUT.yaml`)."""
 
@@ -57,6 +66,7 @@ class AnalysisInput(BaseModel):
     references: ReferenceSpec = Field(default_factory=ReferenceSpec)
     reference_repos: list[ReferenceRepo] = Field(default_factory=list)
     datasets: list[DatasetInput] = Field(default_factory=list)
+    environment: EnvironmentSpec = Field(default_factory=EnvironmentSpec)
 
 
 class IndexedReference(BaseModel):
