@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -63,6 +64,7 @@ class AnalysisInput(BaseModel):
 
     analysis_name: str = "hep_analysis"
     goal: str
+    novel_channel: bool = False  # True: no prior measurement/search of the signal exists
     references: ReferenceSpec = Field(default_factory=ReferenceSpec)
     reference_repos: list[ReferenceRepo] = Field(default_factory=list)
     datasets: list[DatasetInput] = Field(default_factory=list)
@@ -189,6 +191,14 @@ class DataProfileRequest(BaseModel):
     notes: str = ""
 
 
+class MissingSource(BaseModel):
+    """A source the analysis needs that is not in the knowledgebase (reported, not fetched)."""
+
+    description: str
+    reason: str = ""
+    hint: str = ""  # title, arXiv/INSPIRE id, or report number; unverified
+
+
 class ResearchRequests(BaseModel):
     """Lead Architect Pass 1 output schema (`RESEARCH_REQUESTS.yaml`)."""
 
@@ -196,11 +206,38 @@ class ResearchRequests(BaseModel):
     literature_queries: list[LiteratureQuery] = Field(default_factory=list)
     code_archaeology_queries: list[CodeArchaeologyQuery] = Field(default_factory=list)
     data_profile_request: DataProfileRequest = Field(default_factory=DataProfileRequest)
+    missing_sources: list[MissingSource] = Field(default_factory=list)
+
+
+_PLAIN_SCALAR_LINE = re.compile(r"^(\s*(?:-\s+)?[A-Za-z_][\w-]*:\s+)([^\s\"'\[{|>&*!%@`#].*)$")
+
+
+def _quote_ambiguous_scalars(text: str) -> str:
+    """Double-quote single-line plain values containing `: ` or ` #` (invalid unquoted YAML).
+
+    Agents often write free text such as `hint: PDG [expert-prior: verify]`; the inner `: `
+    makes it a YAML syntax error. Only applied as a fallback after a failed parse.
+    """
+    out: list[str] = []
+    for line in text.splitlines():
+        m = _PLAIN_SCALAR_LINE.match(line)
+        if m and (": " in m.group(2) or " #" in m.group(2)):
+            value = m.group(2).replace("\\", "\\\\").replace('"', '\\"')
+            line = f'{m.group(1)}"{value}"'
+        out.append(line)
+    return "\n".join(out) + "\n"
 
 
 def load_research_requests(path: Path) -> ResearchRequests:
-    """Load and validate RESEARCH_REQUESTS.yaml."""
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    """Load and validate RESEARCH_REQUESTS.yaml (repairing unquoted `: ` in free text)."""
+    text = path.read_text(encoding="utf-8")
+    try:
+        raw = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        try:
+            raw = yaml.safe_load(_quote_ambiguous_scalars(text)) or {}
+        except yaml.YAMLError as exc:
+            raise ValueError(f"{path.name} is not valid YAML: {exc}") from exc
     return ResearchRequests.model_validate(raw)
 
 

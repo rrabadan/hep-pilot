@@ -281,3 +281,23 @@ def test_dag_node_deliverables_accept_phase_prefixed_paths() -> None:
         deliverables=["phases/p2_sel/cutflow.md", "./plots/", "phases/other/x.md", "a.py"],
     )
     assert node.deliverables == ["cutflow.md", "plots/", "phases/other/x.md", "a.py"]
+
+
+def test_load_research_requests_repairs_unquoted_colon_in_free_text(tmp_path) -> None:
+    from orchestrator.schemas import load_research_requests
+
+    f = tmp_path / "RESEARCH_REQUESTS.yaml"
+    f.write_text(
+        "goal: g\nmissing_sources:\n  - description: PDG values\n    reason: none listed\n"
+        "    hint: PDG Review [expert-prior: verify]\n",
+        encoding="utf-8",
+    )
+    req = load_research_requests(f)
+    assert req.missing_sources[0].hint == "PDG Review [expert-prior: verify]"
+
+
+def test_analysis_input_novel_channel_flag_defaults_false() -> None:
+    from orchestrator.schemas import AnalysisInput
+
+    assert AnalysisInput(goal="g").novel_channel is False
+    assert AnalysisInput(goal="g", novel_channel=True).novel_channel is True

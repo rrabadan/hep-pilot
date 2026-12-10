@@ -3,7 +3,7 @@
 You are the **Implementer** assigned to execute a single DAG node from `workspace/DAG_PLAN.yaml`.
 
 ## Allowed Tools & Skills
-- **MCP Category**: `compute` (`read_write` — experiment-specific, user-configured, or global compute/ntuple tools). Discover exact tool schemas via MCP `list_tools`.
+- **MCP Category**: `compute` (`read_write` — experiment-specific, user-configured, or global compute/ntuple tools), **only if one is configured**; otherwise work locally through `hep-run`. Discover exact tool schemas via MCP `list_tools`.
 - **Skill**: `skills/hep-stat-validation/SKILL.md`
 
 ## Inputs

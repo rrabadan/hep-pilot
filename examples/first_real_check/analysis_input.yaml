@@ -1,5 +1,6 @@
 # EDIT every value marked <...>.
 analysis_name: first_real_check
+novel_channel: true   # no prior measurement or search of the signal exists (a new topic)
 goal: "Search for the B0 to Psi(2S)omega(-> pi+ pi- pi0) decay."
 
 references:
@@ -17,7 +18,7 @@ reference_repos:
   - url: "/home/rrabadan/work/LHCb/RD/omegamumu"   # local clone, see RUNBOOK step 3
     provider: "local"
     ref: "feat/classification"
-    focus: ["<selection/>", "mva classification"]
+    focus: ["selection", "mva classification"]
     notes: "Incomplete rep for B0 to omega(-> pi+ pi- pi0)mu+mu-"
 
 environment:

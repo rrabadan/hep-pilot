@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime
 from pathlib import Path
 
+from orchestrator.blocked import brief_is_blocked
 from orchestrator.environment import EnvironmentManager
 from orchestrator.harness_adapter import (
     WorkspaceContext,
@@ -23,6 +26,7 @@ from orchestrator.schemas import (
     IngestResultItem,
     McpServerConfig,
     ReferenceDocument,
+    ResearchRequests,
     load_research_requests,
     save_analysis_input,
     save_indexed_references,
@@ -30,6 +34,15 @@ from orchestrator.schemas import (
 from orchestrator.telemetry import (
     sha256_file,
 )
+
+
+# `Status: BLOCKED ...` (any markdown decoration) or a heading/title ending `— BLOCKED`.
+class Phase0BlockedError(RuntimeError):
+    """Phase 0 cannot produce a trustworthy plan because required inputs are missing."""
+
+    def __init__(self, blockers: list[str]) -> None:
+        self.blockers = blockers
+        super().__init__("Phase 0 blocked:\n" + "\n".join(f"- {b}" for b in blockers))
 
 
 class Phase0Mixin:
@@ -200,12 +213,128 @@ class Phase0Mixin:
         )
         return written
 
-    def _run_phase0(self, goal: str, *, analysis_input: AnalysisInput | None = None) -> None:
-        prepare_files: list[Path] = []
-        if analysis_input is not None:
-            prepare_files = self._run_phase0_prepare(analysis_input)
+    def _write_library_catalog(self) -> Path | None:
+        """List what the knowledgebase holds so the Lead Architect can plan beyond the manifest."""
+        found = self._find_knowledgebase_catalog()
+        if found is None or (self.mcp_client is None and self.override_adapter == "mock"):
+            return None
+        server_name, srv = found
+        client = self.mcp_client or McpToolClient(
+            servers={server_name: srv}, telemetry=self.telemetry, cwd=self.repo_root
+        )
+        try:
+            raw = client.call_tool(server_name, "list_documents", {}, node_id="phase0_catalog")
+        except Exception as exc:  # the catalog is advisory; never fail Phase 0 over it
+            self._emit_progress(f"Phase 0: library catalog unavailable ({exc.__class__.__name__})")
+            return None
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except json.JSONDecodeError:
+                return None
+        docs = raw.get("documents", []) if isinstance(raw, dict) else []
+        lines = [
+            "# LIBRARY_CATALOG",
+            "",
+            f"Documents available in knowledgebase `{server_name}` "
+            f"({len(docs)} total; showing up to 200). Scouts can search all of them, not only "
+            "the ones pinned in the manifest.",
+            "",
+        ]
+        for d in docs[:200]:
+            meta = d.get("metadata") or {}
+            bits = [str(meta[k]) for k in ("kind", "year", "experiment") if meta.get(k)]
+            if d.get("pages"):
+                bits.append(f"{d['pages']} pp")
+            desc = " ".join(str(d.get("description") or "").split())[:160]
+            lines.append(
+                f"- `{d.get('name')}` — {d.get('title') or ''} ({', '.join(bits)}) {desc}".rstrip()
+            )
+        path = self.workspace_dir / "LIBRARY_CATALOG.md"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
 
-        # Pass 1: Lead Architect -> RESEARCH_REQUESTS.yaml
+    def _find_knowledgebase_catalog(self) -> tuple[str, McpServerConfig] | None:
+        for name, srv in self.mcp_config.mcpServers.items():
+            if (
+                srv.enabled
+                and srv.category == "knowledgebase"
+                and "list_documents" in (srv.read_only_tools or srv.allowed_tools)
+            ):
+                return name, srv
+        return None
+
+    def _write_missing_sources(self, requests: object) -> None:
+        missing = getattr(requests, "missing_sources", [])
+        if not missing:
+            return
+        lines = [
+            "# MISSING_SOURCES",
+            "",
+            "Needed by the plan but not in the knowledgebase "
+            "(identifiers are the architect's unverified hints; index them yourself):",
+            "",
+        ]
+        for m in missing:
+            hint = f" — hint: {m.hint}" if m.hint else ""
+            lines.append(f"- {m.description}{hint}" + (f" (why: {m.reason})" if m.reason else ""))
+        (self.workspace_dir / "MISSING_SOURCES.md").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+        self._emit_progress(
+            f"Phase 0: architect reports {len(missing)} missing source(s); see MISSING_SOURCES.md"
+        )
+
+    _STALE_PHASE0_ARTIFACTS = (
+        "RESEARCH_REQUESTS.yaml",
+        "research_briefs",
+        "DATA_PROFILE.md",
+        "METHODOLOGY_SPEC.md",
+        "DAG_PLAN.yaml",
+        "MISSING_SOURCES.md",
+        "PHASE0_BLOCKERS.md",
+    )
+
+    def _archive_stale_phase0_artifacts(self) -> Path | None:
+        """Move outputs of an earlier Phase 0 aside so a fresh run cannot silently reuse them."""
+        stale = [
+            self.workspace_dir / name
+            for name in self._STALE_PHASE0_ARTIFACTS
+            if (self.workspace_dir / name).exists()
+        ]
+        if not stale:
+            return None
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        dest = self.workspace_dir / ".invalidated" / f"{stamp}_phase0_rerun"
+        dest.mkdir(parents=True, exist_ok=True)
+        for path in stale:
+            shutil.move(str(path), str(dest / path.name))
+        self._emit_progress(
+            f"Phase 0: archived {len(stale)} artifact(s) from an earlier run to "
+            f"{dest.relative_to(self.workspace_dir)}"
+        )
+        return dest
+
+    def _write_blockers(self, blockers: list[str]) -> None:
+        text = "# PHASE0_BLOCKERS\n\nPhase 0 stopped before synthesis. Fix these, then re-run:\n\n"
+        text += "\n".join(f"- {b}" for b in blockers) + "\n"
+        (self.workspace_dir / "PHASE0_BLOCKERS.md").write_text(text, encoding="utf-8")
+
+    _FANOUT_MARKER = "research_briefs/.fanout_complete"
+
+    def _fanout_complete(self) -> bool:
+        """True if a previous run finished the sub-agent fan-out (marker, or legacy briefs)."""
+        if (self.workspace_dir / self._FANOUT_MARKER).exists():
+            return True
+        briefs = self.workspace_dir / "research_briefs"
+        return (
+            briefs.is_dir()
+            and any(briefs.glob("*.md"))
+            and (self.workspace_dir / "DATA_PROFILE.md").exists()
+        )
+
+    def _phase0_pass1(self, goal: str, prepare_files: list[Path]) -> ResearchRequests:
+        """Pass 1: Lead Architect -> RESEARCH_REQUESTS.yaml."""
         pass1_ctx = WorkspaceContext(
             goal=goal,
             workspace_dir=self.workspace_dir,
@@ -228,6 +357,7 @@ class Phase0Mixin:
         requests = load_research_requests(req_path)
         for p in requests.data_profile_request.data_paths:
             self._register_data_target(p)
+        self._write_missing_sources(requests)
 
         self.decision_logger.log(
             DecisionLogEntry(
@@ -238,8 +368,10 @@ class Phase0Mixin:
                 citations=p1_res.citations,
             )
         )
+        return requests
 
-        # Parallel fan-out: Literature Scouts, Code-Archaeologists, Data Profiler
+    def _phase0_fanout(self, goal: str, requests: ResearchRequests) -> list[Path]:
+        """Parallel fan-out: Literature Scouts, Code-Archaeologists, Data Profiler."""
         tasks: list[tuple[str, WorkspaceContext]] = []
         for lq in requests.literature_queries:
             tasks.append(
@@ -326,17 +458,93 @@ class Phase0Mixin:
                     )
                 )
         self._check_budget()
+        marker = self.workspace_dir / self._FANOUT_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("fan-out finished\n", encoding="utf-8")
+        return brief_files
+
+    def _run_phase0(
+        self,
+        goal: str,
+        *,
+        analysis_input: AnalysisInput | None = None,
+        allow_blocked: bool = False,
+        reuse_research: bool = False,
+        stop_after: str | None = None,
+    ) -> bool:
+        """Run Phase 0. Returns False if it stopped early at `stop_after` (pass1 | fanout)."""
+        has_datasets = bool(analysis_input is not None and analysis_input.datasets)
+        if not has_datasets:
+            self._emit_progress(
+                "Phase 0: no datasets declared; DATA_PROFILE.md will be empty and "
+                "data-dependent items stay TBD."
+            )
+
+        prepare_files: list[Path] = []
+        if analysis_input is not None:
+            prepare_files = self._run_phase0_prepare(analysis_input)
+        catalog = self._write_library_catalog()
+        if catalog is not None:
+            prepare_files.append(catalog)
+
+        req_path = self.workspace_dir / "RESEARCH_REQUESTS.yaml"
+        if reuse_research and req_path.exists():
+            requests = load_research_requests(req_path)  # validates hand edits before any spend
+            for p in requests.data_profile_request.data_paths:
+                self._register_data_target(p)
+            if self._fanout_complete():
+                self._emit_progress(
+                    "Phase 0: reusing existing RESEARCH_REQUESTS.yaml and research_briefs/ "
+                    "(skipping Pass 1 and the sub-agent fan-out)"
+                )
+            else:
+                self._emit_progress(
+                    "Phase 0: reusing RESEARCH_REQUESTS.yaml (skipping Pass 1); "
+                    "running the sub-agent fan-out"
+                )
+                self._phase0_fanout(goal, requests)
+        else:
+            self._archive_stale_phase0_artifacts()
+            requests = self._phase0_pass1(goal, prepare_files)
+            if stop_after == "pass1":
+                self._emit_progress(
+                    "Phase 0: stopped after Pass 1. Review/edit RESEARCH_REQUESTS.yaml, then "
+                    "re-run with --resume to launch the sub-agents."
+                )
+                return False
+            self._phase0_fanout(goal, requests)
+        if stop_after == "fanout":
+            self._emit_progress(
+                "Phase 0: stopped after the sub-agent fan-out. Review research_briefs/, then "
+                "re-run with --resume to synthesize the spec and plan."
+            )
+            return False
 
         # Pass 2: Lead Architect synthesizes METHODOLOGY_SPEC.md + DAG_PLAN.yaml
         briefs_dir = self.workspace_dir / "research_briefs"
         discovered_briefs = sorted(briefs_dir.glob("*.md")) if briefs_dir.exists() else []
+
+        blockers = []
+        scanned = [*discovered_briefs]
+        if has_datasets:  # an empty profile is expected, not a blocker, without datasets
+            scanned.append(self.workspace_dir / "DATA_PROFILE.md")
+        for path in scanned:
+            marker = brief_is_blocked(path) if path.exists() else None
+            if marker:
+                blockers.append(f"{path.relative_to(self.workspace_dir)}: {marker}")
+        if blockers and not allow_blocked:
+            self._write_blockers(blockers)
+            self._emit_progress(
+                f"Phase 0 blocked: {len(blockers)} sub-agent output(s) marked BLOCKED "
+                "(see PHASE0_BLOCKERS.md); skipping Lead Architect Pass 2."
+            )
+            raise Phase0BlockedError(blockers)
         relevant = self._dedupe_existing_paths(
             [
                 self.workspace_dir / "ANALYSIS_INPUT.yaml",
                 self.workspace_dir / "INDEXED_REFERENCES.yaml",
                 req_path,
                 self.workspace_dir / "DATA_PROFILE.md",
-                *brief_files,
                 *discovered_briefs,
             ]
         )
@@ -383,3 +591,4 @@ class Phase0Mixin:
             status="approved",
         )
         self._emit_progress("Phase 0 complete: committed METHODOLOGY_SPEC.md and DAG_PLAN.yaml")
+        return True

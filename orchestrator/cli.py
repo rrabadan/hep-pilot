@@ -15,7 +15,11 @@ from orchestrator.schemas import (
     load_thresholds_config,
     parse_regression_tickets,
 )
-from orchestrator.state_machine import OrchestratorEngine, resolve_mcps_for_role
+from orchestrator.state_machine import (
+    OrchestratorEngine,
+    Phase0BlockedError,
+    resolve_mcps_for_role,
+)
 
 
 def _resolve_repo_root() -> Path:
@@ -133,6 +137,20 @@ def _check_agent_access(
     help="Stop after Phase 0 (research, spec, DAG plan); continue later with --resume.",
 )
 @click.option(
+    "--stop-after",
+    type=click.Choice(["pass1", "fanout"], case_sensitive=False),
+    default=None,
+    help=(
+        "Stop Phase 0 early to review it: 'pass1' after the architect's research requests, "
+        "'fanout' after the sub-agent briefs. Edit the files, then continue with --resume."
+    ),
+)
+@click.option(
+    "--allow-blocked",
+    is_flag=True,
+    help="Continue to synthesis even if inputs are missing or sub-agent outputs are BLOCKED.",
+)
+@click.option(
     "--benchmark-defect",
     is_flag=True,
     help="In mock mode, inject an upstream mass-window defect to test regression routing.",
@@ -155,6 +173,8 @@ def run_cmd(
     resume: bool,
     approve_gates: tuple[str, ...],
     phase0_only: bool,
+    stop_after: str | None,
+    allow_blocked: bool,
     benchmark_defect: bool,
     quiet: bool,
 ) -> None:
@@ -190,13 +210,39 @@ def run_cmd(
         command_str=f"hep-pilot run --mode {mode.lower()} --workspace {workspace}",
         progress_callback=(None if quiet else lambda line: click.echo(line, err=True)),
     )
-    plan = engine.run(
-        goal=effective_goal,
-        analysis_input=analysis_input,
-        resume=resume,
-        approved_gates=set(approve_gates),
-        phase0_only=phase0_only,
-    )
+    try:
+        plan = engine.run(
+            goal=effective_goal,
+            analysis_input=analysis_input,
+            resume=resume,
+            approved_gates=set(approve_gates),
+            phase0_only=phase0_only,
+            allow_blocked=allow_blocked,
+            stop_after=stop_after.lower() if stop_after else None,
+        )
+    except Phase0BlockedError as exc:
+        click.echo("Phase 0 blocked: fix the following, then re-run.", err=True)
+        for blocker in exc.blockers:
+            click.echo(f"  - {blocker}", err=True)
+        click.echo(
+            f"Details: {workspace}/PHASE0_BLOCKERS.md (use --allow-blocked to continue anyway).",
+            err=True,
+        )
+        raise SystemExit(2) from exc
+    except ValueError as exc:  # e.g. an invalid hand-edited RESEARCH_REQUESTS.yaml
+        raise click.ClickException(f"Invalid Phase 0 input: {exc}") from exc
+
+    if plan is None:  # stopped early via --stop-after
+        click.echo(
+            json.dumps(
+                {
+                    "stopped_after": stop_after,
+                    "total_cost_usd": round(engine.total_cost_usd, 6),
+                },
+                indent=2,
+            )
+        )
+        return
 
     summary = {
         "analysis_name": plan.analysis_name,

@@ -40,6 +40,14 @@ uv run hep-pilot validate --config-dir $K   # resolves each role's MCP bindings;
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8765/mcp   # any HTTP response means it is up
 ```
 
+## 6-pre. Review the architect's plan before any sub-agent runs (about $0.2)
+
+Add `--stop-after pass1` to the Phase 0 command. It writes `RESEARCH_REQUESTS.yaml` and
+`LIBRARY_CATALOG.md`, then exits. Read and edit the queries, `pinned_refs`, `missing_sources`
+and the data request. Re-run the same command with `--resume` instead: Pass 1 is skipped, your
+edited file is validated first, and the sub-agent fan-out runs from it. Use `--stop-after fanout`
+the same way to review `research_briefs/` before the architect's Pass 2.
+
 ## 6a. Phase 0 only (research + spec + DAG plan, no implementers) — do this first
 ```bash
 uv run hep-pilot run \

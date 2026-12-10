@@ -174,3 +174,22 @@ def test_gemini_decision_evaluator_payload_and_response(monkeypatch, tmp_path: P
     assert findings == []
     assert in_tok == 400
     assert out_tok == 50
+
+
+def test_tier1_rejects_deliverable_marked_blocked(tmp_path: Path) -> None:
+    gate = DecisionGate(Tier1Config())
+    node = DagNode(id="input_audit", name="Audit", description="audit", deliverables=["audit.md"])
+    (tmp_path / "audit.md").write_text(
+        "# Audit\n\nStatus: BLOCKED — no datasets\n", encoding="utf-8"
+    )
+    (tmp_path / "smoke_test.log").write_text("ok", encoding="utf-8")
+    ev = gate.evaluate(
+        node=node,
+        agent_result=AgentResult(success=True, summary="ok", citations=["x"]),
+        phase_dir=tmp_path,
+        methodology_excerpt="spec",
+        mode="autonomous",
+    )
+    assert ev.confidence <= 0.30
+    assert ev.decision == GateDecision.RETRY
+    assert "BLOCKED" in ev.rationale

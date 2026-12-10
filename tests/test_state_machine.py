@@ -7,6 +7,7 @@ from orchestrator.harness_adapter import AgentResult
 from orchestrator.schemas import (
     DagNode,
     DagPlan,
+    DatasetInput,
     GuardrailsConfig,
     HarnessesConfig,
     McpServersConfig,
@@ -247,6 +248,7 @@ def test_phase0_prepare_invokes_agnostic_ingest_tool_stdio_and_http(tmp_path: Pa
             core=[ReferenceDocument(source=str(local_pdf), notes="Core AN")],
             broad=[ReferenceDocument(source="inspire:2643451", tags=["pdg"])],
         ),
+        datasets=[DatasetInput(path="data.root")],
     )
 
     class FakeMcpClient:
@@ -514,6 +516,7 @@ def test_cross_phase_context_handoffs(tmp_path: Path) -> None:
         references=ReferenceSpec(
             core=[ReferenceDocument(source="preindexed_core", doc_id="core1")]
         ),
+        datasets=[DatasetInput(path="data.root")],
     )
 
     def arch_handler(role_prompt, ctx, skills, mcps):
@@ -880,3 +883,56 @@ def test_dataset_provenance_hashing_cached_and_preserves_remote_uris(
     for entry in prov_entries:
         assert len(entry["data_hashes"][str(local_data)]) == 64
         assert entry["data_hashes"][remote_uri] == "uri:root"
+
+
+def test_library_catalog_and_missing_sources_are_written(tmp_path: Path) -> None:
+    import json
+
+    from orchestrator.schemas import McpServerConfig, MissingSource, ResearchRequests
+    from orchestrator.state_machine import OrchestratorEngine
+
+    repo_root = Path(__file__).resolve().parent.parent
+    kb = McpServerConfig(
+        category="knowledgebase",
+        transport="streamable_http",
+        url="http://127.0.0.1:1/mcp",
+        read_only_tools=["list_documents"],
+    )
+
+    class FakeClient:
+        def call_tool(self, server, tool, args=None, *, node_id="x"):
+            assert tool == "list_documents"
+            return json.dumps(
+                {
+                    "count": 1,
+                    "documents": [
+                        {
+                            "name": "pdg.pdf",
+                            "title": "PDG Review",
+                            "description": "Particle properties",
+                            "pages": 12,
+                            "metadata": {"kind": "paper", "year": 2024},
+                        }
+                    ],
+                }
+            )
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=tmp_path / "ws",
+        harnesses_config=HarnessesConfig(roles={}),
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=McpServersConfig(mcpServers={"kb": kb}),
+        mcp_client=FakeClient(),
+        override_adapter="claude_code",
+    )
+    path = engine._write_library_catalog()
+    text = path.read_text(encoding="utf-8")
+    assert "`pdg.pdf` — PDG Review (paper, 2024, 12 pp)" in text
+
+    reqs = ResearchRequests(
+        goal="g",
+        missing_sources=[MissingSource(description="PDG 2024", hint="PDG", reason="masses")],
+    )
+    engine._write_missing_sources(reqs)
+    assert "PDG 2024" in (tmp_path / "ws" / "MISSING_SOURCES.md").read_text(encoding="utf-8")
