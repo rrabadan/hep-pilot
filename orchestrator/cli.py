@@ -17,9 +17,12 @@ from orchestrator.schemas import (
 )
 from orchestrator.state_machine import (
     OrchestratorEngine,
-    Phase0BlockedError,
+    PlanningBlockedError,
     resolve_mcps_for_role,
 )
+
+# Old names of the --stop-after values, still accepted.
+_STOP_ALIASES = {"pass1": "plan", "fanout": "gather"}
 
 
 def _resolve_repo_root() -> Path:
@@ -132,17 +135,21 @@ def _check_agent_access(
     help="Node ID(s) whose human_gate is approved when resuming.",
 )
 @click.option(
+    "--planning-only",
     "--phase0-only",
+    "planning_only",
     is_flag=True,
-    help="Stop after Phase 0 (research, spec, DAG plan); continue later with --resume.",
+    help="Stop after Planning (research, spec, DAG plan); continue later with --resume.",
 )
 @click.option(
     "--stop-after",
-    type=click.Choice(["pass1", "fanout"], case_sensitive=False),
+    type=click.Choice(["plan", "gather", "pass1", "fanout"], case_sensitive=False),
+    metavar="[plan|gather]",
     default=None,
     help=(
-        "Stop Phase 0 early to review it: 'pass1' after the architect's research requests, "
-        "'fanout' after the sub-agent briefs. Edit the files, then continue with --resume."
+        "Stop Planning early to review it: 'plan' after the architect's research requests, "
+        "'gather' after the sub-agent briefs. Edit the files, then continue with --resume. "
+        "(pass1 and fanout are the old names for plan and gather.)"
     ),
 )
 @click.option(
@@ -172,13 +179,13 @@ def run_cmd(
     adapter: str | None,
     resume: bool,
     approve_gates: tuple[str, ...],
-    phase0_only: bool,
+    planning_only: bool,
     stop_after: str | None,
     allow_blocked: bool,
     benchmark_defect: bool,
     quiet: bool,
 ) -> None:
-    """Run Phase 0 research and the deterministic DAG execution loop."""
+    """Run Planning research and the deterministic DAG execution loop."""
     analysis_input = load_analysis_input(input_path) if input_path is not None else None
     effective_goal = goal or (analysis_input.goal if analysis_input is not None else None)
     if not effective_goal:
@@ -216,24 +223,28 @@ def run_cmd(
             analysis_input=analysis_input,
             resume=resume,
             approved_gates=set(approve_gates),
-            phase0_only=phase0_only,
+            planning_only=planning_only,
             allow_blocked=allow_blocked,
-            stop_after=stop_after.lower() if stop_after else None,
+            stop_after=_STOP_ALIASES.get(stop_after.lower(), stop_after.lower())
+            if stop_after
+            else None,
         )
-    except Phase0BlockedError as exc:
-        click.echo("Phase 0 blocked: fix the following, then re-run.", err=True)
+    except PlanningBlockedError as exc:
+        click.echo("Planning blocked: fix the following, then re-run.", err=True)
         for blocker in exc.blockers:
             click.echo(f"  - {blocker}", err=True)
         click.echo("Use --allow-blocked to continue anyway.", err=True)
         raise SystemExit(2) from exc
     except ValueError as exc:  # e.g. an invalid hand-edited RESEARCH_REQUESTS.yaml
-        raise click.ClickException(f"Invalid Phase 0 input: {exc}") from exc
+        raise click.ClickException(f"Invalid Planning input: {exc}") from exc
 
     if plan is None:  # stopped early via --stop-after
         click.echo(
             json.dumps(
                 {
-                    "stopped_after": stop_after,
+                    "stopped_after": _STOP_ALIASES.get(stop_after.lower(), stop_after.lower())
+                    if stop_after
+                    else None,
                     "total_cost_usd": round(engine.total_cost_usd, 6),
                 },
                 indent=2,

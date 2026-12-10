@@ -1,9 +1,9 @@
 ---
 name: research-planning
-description: How the Lead Architect plans Pass 1 research requests — which queries are worth a sub-agent, keeping queries neutral, separating its own priors from what scouts are asked, and recognising when the analysis has no precedent.
+description: How the Lead Architect plans the research requests of the plan step — which queries are worth a sub-agent, keeping queries neutral, separating its own priors from what scouts are asked, and recognising when the analysis has no precedent.
 ---
 
-# Research Planning Skill (Lead Architect, Pass 1)
+# Research Planning Skill (Lead Architect, plan step)
 
 Use this skill when writing `RESEARCH_REQUESTS.yaml`. Every query you write costs a sub-agent turn and its answer feeds the spec, so write fewer, sharper queries.
 
@@ -29,7 +29,7 @@ Scouts must report what the sources say, not confirm what you expect. A query st
 - Bad: "Verify the ratio B(ψ(2S)X)/B(J/ψX) is about 0.5–0.6 and that ψ(2S)→J/ψππ is the dominant background."
 - Good: "Report measured B(B→ψ(2S)X) and B(B→J/ψX) for the same X, with uncertainties and the source table."
 
-Put your own expectations in `architect_priors` (a list of strings in `RESEARCH_REQUESTS.yaml`). Scouts are not given that field. You and Pass 2 read it back when weighing what the briefs found. Label each prior `[expert-prior: verify]`, and give a query or `missing_sources` entry that would verify it. A named textbook method or theorem (Wilks' theorem, the CLs construction) is `[standard-method]`: it needs no query and no `missing_sources` entry. The label never covers a number, a threshold or a claim about this analysis. A prior never becomes a baseline cut until a source confirms it.
+Put your own expectations in `architect_priors` (a list of strings in `RESEARCH_REQUESTS.yaml`). Scouts are not given that field. You and the synthesis step read it back when weighing what the briefs found. Label each prior `[expert-prior: verify]`, and give a query or `missing_sources` entry that would verify it. A named textbook method or theorem (Wilks' theorem, the CLs construction) is `[standard-method]`: it needs no query and no `missing_sources` entry. The label never covers a number, a threshold or a claim about this analysis. A prior never becomes a baseline cut until a source confirms it.
 
 ## 3. Recognise a new topic
 The analysis may have no precedent. Treat it as new when `novel_channel: true` is set in `ANALYSIS_INPUT.yaml`, or when the goal reads like "Search for…", "Observation of…" or "First measurement of…" of a channel the library does not cover.

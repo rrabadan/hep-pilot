@@ -55,7 +55,7 @@ def test_capture_repo_state(repo: Path, tmp_path: Path) -> None:
     assert capture_repo_state(tmp_path / "nope").error  # never raises
 
 
-def test_phase0_logs_repo_state_and_gives_it_to_the_archaeologist(
+def test_planning_logs_repo_state_and_gives_it_to_the_archaeologist(
     repo: Path, tmp_path: Path
 ) -> None:
     ws = tmp_path / "ws"
@@ -92,9 +92,9 @@ def test_phase0_logs_repo_state_and_gives_it_to_the_archaeologist(
         analysis_input=AnalysisInput(
             goal="g", reference_repos=[ReferenceRepo(url=str(repo), provider="local", ref="feat/x")]
         ),
-        stop_after="fanout",
+        stop_after="gather",
     )
     commit = capture_repo_state(repo).commit or ""
     assert f"commit {commit[:12]}" in seen[0] and "working tree clean" in seen[0]
     log = (ws / "DECISION_LOG.jsonl").read_text(encoding="utf-8")
-    assert "phase0_repo_state" in log and commit in log
+    assert "planning_repo_state" in log and commit in log

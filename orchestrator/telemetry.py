@@ -297,9 +297,7 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def fingerprint_file(
-    path: Path, *, max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES
-) -> str:
+def fingerprint_file(path: Path, *, max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES) -> str:
     """Return SHA-256 for small files or fast `stat` fingerprint above `max_full_hash_bytes`."""
     try:
         st = path.stat()

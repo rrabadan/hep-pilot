@@ -1,4 +1,4 @@
-"""Phase 0 pre-flight: input snapshot, repo state, reference resolution, library catalogue."""
+"""Planning pre-flight: input snapshot, repo state, reference resolution, library catalogue."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def prepare(
     if not tagged_refs:
         return written, repo_states
 
-    ctx.emit_progress(f"Phase 0 pre-flight: preparing {len(tagged_refs)} reference(s)...")
+    ctx.emit_progress(f"Planning pre-flight: preparing {len(tagged_refs)} reference(s)...")
     server_name, idx_entries = ingest_references(ctx, tagged_refs, catalog_names)
 
     refs_path = ctx.workspace_dir / "INDEXED_REFERENCES.yaml"
@@ -56,7 +56,7 @@ def prepare(
     written.append(refs_path)
     ctx.decision_logger.log(
         DecisionLogEntry(
-            node_id="phase0_ingest",
+            node_id="planning_ingest",
             agent_role="orchestrator",
             proposal=(
                 f"Prepared {len(idx_entries)} reference(s)"
@@ -66,7 +66,7 @@ def prepare(
         )
     )
     ctx.emit_progress(
-        f"Phase 0 pre-flight: indexed {len(idx_entries)} reference(s)"
+        f"Planning pre-flight: indexed {len(idx_entries)} reference(s)"
         + (f" via {server_name}" if server_name else " (pre-indexed)")
     )
     return written, repo_states
@@ -82,13 +82,13 @@ def record_repo_states(ctx: RunContext, analysis_input: AnalysisInput) -> dict[s
         state = capture_repo_state(path, repo.ref)
         repo_states[str(path)] = state
         for warning in state.warnings():
-            ctx.emit_progress(f"Phase 0 pre-flight: repo {path.name}: {warning}")
+            ctx.emit_progress(f"Planning pre-flight: repo {path.name}: {warning}")
     for state in repo_states.values():
         summary = f"{Path(state.path).name}: {state.summary()}"
-        ctx.emit_progress(f"Phase 0 pre-flight: repo {summary}")
+        ctx.emit_progress(f"Planning pre-flight: repo {summary}")
         ctx.decision_logger.log(
             DecisionLogEntry(
-                node_id="phase0_repo_state",
+                node_id="planning_repo_state",
                 agent_role="orchestrator",
                 proposal=summary,
                 citations=[state.commit] if state.commit else [],
@@ -120,9 +120,9 @@ def write_library_catalog(
         servers={server_name: srv}, telemetry=ctx.telemetry, cwd=ctx.repo_root
     )
     try:
-        raw = client.call_tool(server_name, "list_documents", {}, node_id="phase0_catalog")
-    except Exception as exc:  # the catalog is advisory; never fail Phase 0 over it
-        ctx.emit_progress(f"Phase 0: library catalog unavailable ({exc.__class__.__name__})")
+        raw = client.call_tool(server_name, "list_documents", {}, node_id="planning_catalog")
+    except Exception as exc:  # the catalog is advisory; never fail Planning over it
+        ctx.emit_progress(f"Planning: library catalog unavailable ({exc.__class__.__name__})")
         return None, set()
     if isinstance(raw, str):
         try:
@@ -163,12 +163,12 @@ def _document_outline(ctx: RunContext, client, server_name: str, doc: str) -> li
     """Top two levels of a document's section tree (titles and pages); advisory, never raises."""
     try:
         raw = client.call_tool(
-            server_name, "get_document_structure", {"doc": doc}, node_id="phase0_catalog"
+            server_name, "get_document_structure", {"doc": doc}, node_id="planning_catalog"
         )
         data = json.loads(raw) if isinstance(raw, str) else raw
         nodes = data.get("structure", []) if isinstance(data, dict) else []
     except Exception as exc:
-        ctx.emit_progress(f"Phase 0: outline of {doc} unavailable ({exc.__class__.__name__})")
+        ctx.emit_progress(f"Planning: outline of {doc} unavailable ({exc.__class__.__name__})")
         return []
     out: list[str] = []
 

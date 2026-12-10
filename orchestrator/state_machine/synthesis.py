@@ -1,4 +1,4 @@
-"""Phase 0 synthesis: Lead Architect Pass 2 and the provenance commit."""
+"""Planning synthesis: Lead Architect synthesis step and the provenance commit."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from orchestrator.state_machine.roles import RoleRunner
 
 
 def synthesize(ctx: RunContext, roles: RoleRunner, goal: str, prepare_files: list[Path]) -> None:
-    """Pass 2: Lead Architect -> METHODOLOGY_SPEC.md + DAG_PLAN.yaml, then provenance commit."""
+    """Synthesis: Lead Architect -> METHODOLOGY_SPEC.md + DAG_PLAN.yaml, then provenance commit."""
     req_path = ctx.workspace_dir / "RESEARCH_REQUESTS.yaml"
     discovered_briefs = list_briefs(ctx)
     relevant = dedupe_existing_paths(
@@ -29,33 +29,35 @@ def synthesize(ctx: RunContext, roles: RoleRunner, goal: str, prepare_files: lis
         ]
     )
 
-    pass2_ctx = WorkspaceContext(
+    synth_ctx = WorkspaceContext(
         goal=goal,
         workspace_dir=ctx.workspace_dir,
         repo_root=ctx.repo_root,
         role_name="lead_architect",
-        node_id="phase0_pass2",
-        pass_name="pass2",
+        node_id="planning_synthesize",
+        pass_name="synthesize",
         task_prompt=("Synthesize METHODOLOGY_SPEC.md and DAG_PLAN.yaml from all collected briefs."),
         relevant_files=relevant,
     )
-    p2_res = roles.invoke("lead_architect", pass2_ctx)
-    if not p2_res.success:
-        raise RuntimeError(f"Lead Architect Pass 2 failed: {p2_res.error or p2_res.summary}")
+    synth_res = roles.invoke("lead_architect", synth_ctx)
+    if not synth_res.success:
+        raise RuntimeError(
+            f"Lead Architect synthesis step failed: {synth_res.error or synth_res.summary}"
+        )
     ctx.check_budget()
 
     ctx.decision_logger.log(
         DecisionLogEntry(
-            node_id="phase0_pass2",
+            node_id="planning_synthesize",
             agent_role="lead_architect",
-            proposal=p2_res.summary,
-            alternatives_rejected=p2_res.alternatives_rejected,
-            citations=p2_res.citations,
+            proposal=synth_res.summary,
+            alternatives_rejected=synth_res.alternatives_rejected,
+            citations=synth_res.citations,
         )
     )
     ctx.provenance.commit_phase(
-        node_id="phase0",
-        message="phase0: synthesize METHODOLOGY_SPEC.md and DAG_PLAN.yaml",
+        node_id="planning",
+        message="planning: synthesize METHODOLOGY_SPEC.md and DAG_PLAN.yaml",
         artifact_paths=[
             *prepare_files,
             req_path,
@@ -68,4 +70,4 @@ def synthesize(ctx: RunContext, roles: RoleRunner, goal: str, prepare_files: lis
         command=ctx.command_str,
         status="approved",
     )
-    ctx.emit_progress("Phase 0 complete: committed METHODOLOGY_SPEC.md and DAG_PLAN.yaml")
+    ctx.emit_progress("Planning complete: committed METHODOLOGY_SPEC.md and DAG_PLAN.yaml")

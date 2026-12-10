@@ -24,7 +24,7 @@ from orchestrator.schemas import (
 )
 from orchestrator.state_machine.context import RunContext
 from orchestrator.state_machine.node_runner import NodeRunnerMixin
-from orchestrator.state_machine.phase0 import Phase0Runner
+from orchestrator.state_machine.planning import PlanningRunner
 from orchestrator.state_machine.regression import RegressionMixin
 from orchestrator.state_machine.roles import RoleRunner
 from orchestrator.telemetry import (
@@ -70,7 +70,7 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
             max_full_hash_bytes=max_full_hash_bytes,
         )
         self.roles = RoleRunner(self.ctx)
-        self.phase0 = Phase0Runner(self.ctx, self.roles)
+        self.planning = PlanningRunner(self.ctx, self.roles)
 
     @property
     def total_cost_usd(self) -> float:
@@ -84,14 +84,14 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         analysis_input: AnalysisInput | None = None,
         resume: bool = False,
         approved_gates: set[str] | None = None,
-        phase0_only: bool = False,
+        planning_only: bool = False,
         allow_blocked: bool = False,
         stop_after: str | None = None,
     ) -> DagPlan | None:
-        """Execute Phase 0 (unless resuming an existing DAG) and the deterministic DAG loop.
+        """Execute Planning (unless resuming an existing DAG) and the deterministic DAG loop.
 
-        With `phase0_only`, stop once Phase 0 has produced the plan; a later `--resume`
-        run executes the DAG nodes. With `stop_after` ("pass1" or "fanout"), stop earlier
+        With `planning_only`, stop once Planning has produced the plan; a later `--resume`
+        run executes the DAG nodes. With `stop_after` ("plan" or "gather"), stop earlier
         and return None; `--resume` continues from there.
         """
         approved_gate_set = approved_gates or set()
@@ -101,9 +101,9 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         try:
             if not (resume and dag_path.exists() and spec_path.exists()):
                 self.ctx.emit_progress(
-                    f"Phase 0: starting (mode={self.ctx.mode}, workspace={self.ctx.workspace_dir})"
+                    f"Planning: starting (mode={self.ctx.mode}, workspace={self.ctx.workspace_dir})"
                 )
-                finished = self.phase0.run(
+                finished = self.planning.run(
                     goal,
                     analysis_input=analysis_input,
                     allow_blocked=allow_blocked,
@@ -121,9 +121,9 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                     f"({approved_count}/{len(plan.nodes)} nodes approved)"
                 )
 
-            if phase0_only:
+            if planning_only:
                 self.ctx.emit_progress(
-                    f"Phase 0 complete ({len(plan.nodes)} nodes planned); stopping before DAG "
+                    f"Planning complete ({len(plan.nodes)} nodes planned); stopping before DAG "
                     f"execution. Review the workspace, then re-run with --resume."
                 )
                 return plan
@@ -148,7 +148,7 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
     def _bootstrap_environment(self, analysis_input: AnalysisInput | None) -> None:
         """Create/refresh the analysis environment before any node runs (idempotent).
 
-        Planning (Phase 0) needs no environment; implementers do, through `hep-run`.
+        Planning needs no environment; implementers do, through `hep-run`.
         """
         if analysis_input is None:
             return

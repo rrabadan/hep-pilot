@@ -14,7 +14,7 @@ Copy this directory somewhere untracked (for example `workspace/kit_local/`), th
 ```bash
 cd ../treeref
 cp /path/to/*.pdf pdfs/             # optional <name>.meta.json: {"kind":"internal_note","title":"...","tags":["..."]}
-uv run python -m service.ingest     # idempotent by SHA-256; hep-pilot's Phase 0 will then report "skipped"
+uv run python -m service.ingest     # idempotent by SHA-256; hep-pilot's planning phase will then report "skipped"
 ```
 Check the page counts first; documents over TreeRef's page cap (default 60) are refused.
 
@@ -42,28 +42,28 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8765/mcp   # any HTTP 
 
 ## 6-pre. Review the architect's plan before any sub-agent runs (about $0.2)
 
-Add `--stop-after pass1` to the Phase 0 command. It writes `RESEARCH_REQUESTS.yaml` and
+Add `--stop-after plan` to the Planning command. It writes `RESEARCH_REQUESTS.yaml` and
 `LIBRARY_CATALOG.md`, then exits. Read and edit the queries, `pinned_refs`, `missing_sources`
-and the data request. Re-run the same command with `--resume` instead: Pass 1 is skipped, your
-edited file is validated first, and the sub-agent fan-out runs from it. Use `--stop-after fanout`
-the same way to review `research_briefs/` before the architect's Pass 2.
+and the data request. Re-run the same command with `--resume` instead: the plan step is skipped, your
+edited file is validated first, and the sub-agent gather step runs from it. Use `--stop-after gather`
+the same way to review `research_briefs/` before the architect's synthesis step.
 
-## 6a. Phase 0 only (research + spec + DAG plan, no implementers) — do this first
+## 6a. Planning only (research + spec + DAG plan, no implementers) — do this first
 ```bash
 uv run hep-pilot run \
   --input $K/analysis_input.yaml \
   --harnesses $K/harnesses.yaml --thresholds $K/thresholds.yaml --mcp-config $K/mcp_servers.json \
-  --mode gated --workspace workspace/first_real_check --phase0-only
+  --mode gated --workspace workspace/first_real_check --planning-only
 ```
 It stops once `DAG_PLAN.yaml` exists, so only the architect and the scout/profiler/archaeologist agents have run.
 Inspect items 1–4 in section 7; edit `METHODOLOGY_SPEC.md` or `DAG_PLAN.yaml` if needed.
 
 ## 6b. Execute the DAG (implementers + reviewer)
-Same command without `--phase0-only`, plus `--resume` (Phase 0 is skipped; the workspace plan is used).
+Same command without `--planning-only`, plus `--resume` (Planning is skipped; the workspace plan is used).
 After a human gate: `--resume --approve-gate <node_id>`. Progress goes to stderr; status:
 `uv run hep-pilot status --workspace workspace/first_real_check`.
 
-If Phase 0 finds missing inputs (any scout or archaeologist output marked `BLOCKED`; an empty `datasets:` is only a warning) it stops before synthesis,
+If Planning finds missing inputs (any scout or archaeologist output marked `BLOCKED`; an empty `datasets:` is only a warning) it stops before synthesis,
 prints the blockers, and exits with code 2. `--allow-blocked` overrides that.
 
 ## 7. What to inspect (in order)

@@ -1,4 +1,4 @@
-"""Phase 0: resolve and ingest the manifest's references into the knowledgebase."""
+"""Planning: resolve and ingest the manifest's references into the knowledgebase."""
 
 from __future__ import annotations
 
@@ -112,7 +112,7 @@ def ingest_references(
             server_name,
             srv.ingest_tool or "ingest_documents",
             payload,
-            node_id="phase0_ingest",
+            node_id="planning_ingest",
         )
         if isinstance(raw_resp, str):
             raw_resp = json.loads(raw_resp)

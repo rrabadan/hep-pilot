@@ -1,6 +1,6 @@
 """RunContext: the shared state and services of one orchestrator run.
 
-Collaborators (role runner, Phase 0, node runner, ...) receive this object and read what they
+Collaborators (role runner, Planning, node runner, ...) receive this object and read what they
 need from it, so their dependencies are declared in one place instead of implied through `self`.
 """
 

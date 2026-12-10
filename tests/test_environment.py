@@ -174,8 +174,8 @@ def test_provenance_records_lock_hash_and_excludes_env_dirs(ws: Path, fake_pixi:
     (ws / ".pixi" / "big.bin").write_text("x", encoding="utf-8")
     prov = GitProvenanceManager(ws, ProvenanceLogger(ws))
     prov.commit_phase(
-        node_id="phase0",
-        message="phase0",
+        node_id="planning",
+        message="planning",
         artifact_paths=[],
         data_paths=None,
         command="hep-pilot run",

@@ -207,20 +207,14 @@ def test_generic_cli_adapter_json_gemini_stats_and_error(monkeypatch, tmp_path: 
         "response": "Verdict: APPROVED",
         "stats": {
             "models": {
-                "gemini-2.5-pro": {
-                    "tokens": {"input": 1000, "candidates": 300, "thoughts": 200}
-                },
-                "gemini-2.5-flash": {
-                    "tokens": {"input": 500, "candidates": 100, "thoughts": 50}
-                },
+                "gemini-2.5-pro": {"tokens": {"input": 1000, "candidates": 300, "thoughts": 200}},
+                "gemini-2.5-flash": {"tokens": {"input": 500, "candidates": 100, "thoughts": 50}},
             }
         },
     }
     monkeypatch.setattr(
         "subprocess.run",
-        lambda cmd, **kwargs: MagicMock(
-            returncode=0, stdout=json.dumps(gemini_payload), stderr=""
-        ),
+        lambda cmd, **kwargs: MagicMock(returncode=0, stdout=json.dumps(gemini_payload), stderr=""),
     )
     cfg_gemini = RoleHarnessConfig(
         adapter="generic_cli",
@@ -451,9 +445,7 @@ def test_claude_code_adapter_headless_permissions_and_mcp_tool_scoping(
     assert cmd3.count("--strict-mcp-config") == 1
 
 
-def test_generic_cli_adapter_scoped_gemini_mcp_settings(
-    monkeypatch, tmp_path: Path
-) -> None:
+def test_generic_cli_adapter_scoped_gemini_mcp_settings(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/gemini")
     mcps = {
         "knowledgebase": McpServerConfig(
@@ -690,8 +682,15 @@ def test_run_refuses_unreadable_local_reference_repo(tmp_path: Path) -> None:
     )
     res = CliRunner().invoke(
         main,
-        ["run", "--input", str(manifest), "--harnesses", str(harnesses),
-         "--workspace", str(tmp_path / "ws")],
+        [
+            "run",
+            "--input",
+            str(manifest),
+            "--harnesses",
+            str(harnesses),
+            "--workspace",
+            str(tmp_path / "ws"),
+        ],
     )
     assert res.exit_code != 0
     assert "not readable by sub_code_archaeologist" in res.output

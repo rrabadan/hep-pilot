@@ -120,14 +120,11 @@ class GenericCLIAdapter(HarnessAdapter):
                 error=f"Missing CLI executable: {binary}",
             )
 
-        full_prompt = (
-            f"{role_prompt.strip()}\n\n---\n\n"
-            + build_agent_prompt(
-                workspace_context,
-                allowed_skills,
-                mcp_config,
-                allow_internal_subagents=self.config.allow_internal_subagents,
-            )
+        full_prompt = f"{role_prompt.strip()}\n\n---\n\n" + build_agent_prompt(
+            workspace_context,
+            allowed_skills,
+            mcp_config,
+            allow_internal_subagents=self.config.allow_internal_subagents,
         )
         env = os.environ.copy()
         env.update(self.config.env)

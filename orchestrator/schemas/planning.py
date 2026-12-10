@@ -1,4 +1,4 @@
-"""Phase 0 schemas (`ANALYSIS_INPUT.yaml`, `INDEXED_REFERENCES.yaml`, `RESEARCH_REQUESTS.yaml`)."""
+"""Planning schemas (`ANALYSIS_INPUT.yaml`, `INDEXED_REFERENCES.yaml`, `RESEARCH_REQUESTS.yaml`)."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ class DatasetInput(BaseModel):
 
 
 class EnvironmentSpec(BaseModel):
-    """Per-analysis runtime environment (`workspace/env/`), bootstrapped in Phase 0."""
+    """Per-analysis runtime environment (`workspace/env/`), bootstrapped in Planning."""
 
     manager: Literal["none", "pixi", "uv"] = "none"
     channels: list[str] = Field(default_factory=lambda: ["conda-forge"])
@@ -72,7 +72,7 @@ class AnalysisInput(BaseModel):
 
 
 class IndexedReference(BaseModel):
-    """Resolved knowledgebase reference recorded by Phase 0 Pre-Flight."""
+    """Resolved knowledgebase reference recorded by Planning Pre-Flight."""
 
     source: str
     tier: Literal["core", "broad"]
@@ -102,7 +102,7 @@ class IngestDocumentItem(BaseModel):
 
 
 class IngestRequest(BaseModel):
-    """Wire payload sent by Phase 0 Pre-Flight to a knowledgebase `ingest_tool`."""
+    """Wire payload sent by Planning Pre-Flight to a knowledgebase `ingest_tool`."""
 
     documents: list[IngestDocumentItem] = Field(default_factory=list)
 
@@ -156,7 +156,7 @@ def save_indexed_references(refs: IndexedReferences, path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Phase 0: RESEARCH_REQUESTS.yaml
+# Planning: RESEARCH_REQUESTS.yaml
 # ---------------------------------------------------------------------------
 
 
@@ -200,7 +200,7 @@ class MissingSource(BaseModel):
 
 
 class ResearchRequests(BaseModel):
-    """Lead Architect Pass 1 output schema (`RESEARCH_REQUESTS.yaml`)."""
+    """Lead Architect plan step output schema (`RESEARCH_REQUESTS.yaml`)."""
 
     goal: str
     literature_queries: list[LiteratureQuery] = Field(default_factory=list)

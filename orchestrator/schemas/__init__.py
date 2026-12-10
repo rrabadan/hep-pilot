@@ -39,7 +39,7 @@ from orchestrator.schemas.dag import (
     load_dag_plan,
     save_dag_plan,
 )
-from orchestrator.schemas.phase0 import (
+from orchestrator.schemas.planning import (
     AnalysisInput,
     CodeArchaeologyQuery,
     DataProfileRequest,

@@ -1,4 +1,4 @@
-"""Phase 0: prepare, Pass 1, fan-out, Pass 2. Stage code lives in the sibling modules."""
+"""Planning: prepare, plan, gather, synthesize. Stage code lives in the sibling modules."""
 
 from __future__ import annotations
 
@@ -11,16 +11,16 @@ from orchestrator.schemas import AnalysisInput, load_research_requests
 from orchestrator.state_machine.context import RunContext
 from orchestrator.state_machine.prepare import prepare, write_library_catalog
 from orchestrator.state_machine.research import (
-    fanout,
-    fanout_complete,
+    gather_complete,
+    gather_evidence,
     list_briefs,
-    pass1,
+    plan_research,
     report_wishlist,
 )
 from orchestrator.state_machine.roles import RoleRunner
 from orchestrator.state_machine.synthesis import synthesize
 
-# Outputs of an earlier Phase 0 that a fresh run moves aside instead of silently reusing.
+# Outputs of an earlier Planning that a fresh run moves aside instead of silently reusing.
 STALE_ARTIFACTS = (
     "RESEARCH_REQUESTS.yaml",
     "research_briefs",
@@ -30,16 +30,16 @@ STALE_ARTIFACTS = (
 )
 
 
-class Phase0BlockedError(RuntimeError):
-    """Phase 0 cannot produce a trustworthy plan because required inputs are missing."""
+class PlanningBlockedError(RuntimeError):
+    """Planning cannot produce a trustworthy plan because required inputs are missing."""
 
     def __init__(self, blockers: list[str]) -> None:
         self.blockers = blockers
-        super().__init__("Phase 0 blocked:\n" + "\n".join(f"- {b}" for b in blockers))
+        super().__init__("Planning blocked:\n" + "\n".join(f"- {b}" for b in blockers))
 
 
-class Phase0Runner:
-    """Sequences the Phase 0 stages; the work of each stage is a function in its own module."""
+class PlanningRunner:
+    """Sequences the Planning stages; the work of each stage is a function in its own module."""
 
     def __init__(self, ctx: RunContext, roles: RoleRunner) -> None:
         self.ctx = ctx
@@ -54,12 +54,12 @@ class Phase0Runner:
         reuse_research: bool = False,
         stop_after: str | None = None,
     ) -> bool:
-        """Run Phase 0. Returns False if it stopped early at `stop_after` (pass1 | fanout)."""
+        """Run Planning. Returns False if it stopped early at `stop_after` (plan | gather)."""
         ctx, roles = self.ctx, self.roles
         has_datasets = bool(analysis_input is not None and analysis_input.datasets)
         if not has_datasets:
             ctx.emit_progress(
-                "Phase 0: no datasets declared; DATA_PROFILE.md will be empty and "
+                "Planning: no datasets declared; DATA_PROFILE.md will be empty and "
                 "data-dependent items stay TBD."
             )
 
@@ -80,55 +80,57 @@ class Phase0Runner:
         req_path = ctx.workspace_dir / "RESEARCH_REQUESTS.yaml"
         resuming = reuse_research and req_path.exists()
 
-        # Stage 1: Pass 1 (architect plans the research)
+        # Stage 1: plan step (architect plans the research)
         if resuming:
             requests = load_research_requests(req_path)  # validates hand edits before any spend
-            ctx.emit_progress("Phase 0: reusing existing RESEARCH_REQUESTS.yaml (skipping Pass 1)")
+            ctx.emit_progress(
+                "Planning: reusing existing RESEARCH_REQUESTS.yaml (skipping plan step)"
+            )
         else:
             self._archive_stale_artifacts()
-            requests = pass1(ctx, roles, goal, prepare_files)
+            requests = plan_research(ctx, roles, goal, prepare_files)
         for p in requests.data_profile_request.data_paths:
             ctx.register_data_target(p)
-        if stop_after == "pass1":
+        if stop_after == "plan":
             ctx.emit_progress(
-                "Phase 0: stopped after Pass 1. Review/edit RESEARCH_REQUESTS.yaml, then "
+                "Planning: stopped after plan step. Review/edit RESEARCH_REQUESTS.yaml, then "
                 "re-run with --resume to launch the sub-agents."
             )
             return False
 
-        # Stage 2: fan-out (scouts, archaeologists, profiler)
-        if resuming and fanout_complete(ctx):
-            ctx.emit_progress("Phase 0: reusing research_briefs/ (skipping the fan-out)")
+        # Stage 2: gather step (scouts, archaeologists, profiler)
+        if resuming and gather_complete(ctx):
+            ctx.emit_progress("Planning: reusing research_briefs/ (skipping the gather step)")
         else:
             if resuming:
-                ctx.emit_progress("Phase 0: running the sub-agent fan-out")
-            fanout(ctx, roles, goal, requests, repo_states)
+                ctx.emit_progress("Planning: running the sub-agent gather step")
+            gather_evidence(ctx, roles, goal, requests, repo_states)
         report_wishlist(ctx)
-        if stop_after == "fanout":
+        if stop_after == "gather":
             ctx.emit_progress(
-                "Phase 0: stopped after the sub-agent fan-out. Review research_briefs/, then "
+                "Planning: stopped after the sub-agent gather step. Review research_briefs/, then "
                 "re-run with --resume to synthesize the spec and plan."
             )
             return False
 
-        # Stage 3: Pass 2 (architect writes METHODOLOGY_SPEC.md + DAG_PLAN.yaml)
+        # Stage 3: synthesis step (architect writes METHODOLOGY_SPEC.md + DAG_PLAN.yaml)
         self._check_blocked_inputs(has_datasets=has_datasets, allow_blocked=allow_blocked)
         synthesize(ctx, roles, goal, prepare_files)
         return True
 
     def _archive_stale_artifacts(self) -> Path | None:
-        """Move outputs of an earlier Phase 0 aside so a fresh run cannot silently reuse them."""
+        """Move outputs of an earlier Planning aside so a fresh run cannot silently reuse them."""
         ws = self.ctx.workspace_dir
         stale = [ws / name for name in STALE_ARTIFACTS if (ws / name).exists()]
         if not stale:
             return None
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        dest = ws / ".invalidated" / f"{stamp}_phase0_rerun"
+        dest = ws / ".invalidated" / f"{stamp}_planning_rerun"
         dest.mkdir(parents=True, exist_ok=True)
         for path in stale:
             shutil.move(str(path), str(dest / path.name))
         self.ctx.emit_progress(
-            f"Phase 0: archived {len(stale)} artifact(s) from an earlier run to "
+            f"Planning: archived {len(stale)} artifact(s) from an earlier run to "
             f"{dest.relative_to(ws)}"
         )
         return dest
@@ -146,7 +148,7 @@ class Phase0Runner:
                 blockers.append(f"{path.relative_to(ws)}: {marker}")
         if blockers and not allow_blocked:
             self.ctx.emit_progress(
-                f"Phase 0 blocked: {len(blockers)} sub-agent output(s) marked BLOCKED; "
-                "skipping Lead Architect Pass 2."
+                f"Planning blocked: {len(blockers)} sub-agent output(s) marked BLOCKED; "
+                "skipping Lead Architect synthesis step."
             )
-            raise Phase0BlockedError(blockers)
+            raise PlanningBlockedError(blockers)

@@ -1,9 +1,9 @@
 ---
 name: analysis-strategy
-description: How the Lead Architect turns research briefs into an analysis strategy in Pass 2 — a decision-led METHODOLOGY_SPEC.md with a quantitative feasibility estimate, plus a small DAG — instead of a compendium of values copied from the sources.
+description: How the Lead Architect turns research briefs into an analysis strategy in the synthesis step — a decision-led METHODOLOGY_SPEC.md with a quantitative feasibility estimate, plus a small DAG — instead of a compendium of values copied from the sources.
 ---
 
-# Analysis Strategy Skill (Lead Architect, Pass 2)
+# Analysis Strategy Skill (Lead Architect, synthesis step)
 
 The spec is a **strategy**: the decisions that shape the analysis and the reasoning behind them. It is not a copy of the reference analysis. Sources and repos stay the place where cut values, fit parameters and tables live; the spec points to them (`as [doc §section | table]`) and states only what is decided or different here. What does not belong is a table or list of values copied from a brief; cite the source instead.
 

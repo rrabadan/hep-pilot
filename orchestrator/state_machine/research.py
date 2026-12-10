@@ -1,4 +1,4 @@
-"""Phase 0 research: Pass 1 planning and the sub-agent fan-out."""
+"""Planning research: plan step planning and the sub-agent gather step."""
 
 from __future__ import annotations
 
@@ -18,14 +18,12 @@ from orchestrator.state_machine.context import RunContext, truncate_inline
 from orchestrator.state_machine.prepare import repo_state_for
 from orchestrator.state_machine.roles import RoleRunner
 
-_FANOUT_MARKER = "research_briefs/.fanout_complete"
-
-FANOUT_MARKER = "research_briefs/.fanout_complete"
+GATHER_MARKER = "research_briefs/.gather_complete"
 
 
-def fanout_complete(ctx: RunContext) -> bool:
-    """True if a previous run finished the sub-agent fan-out (marker file)."""
-    return (ctx.workspace_dir / FANOUT_MARKER).exists()
+def gather_complete(ctx: RunContext) -> bool:
+    """True if a previous run finished the sub-agent gather step (marker file)."""
+    return (ctx.workspace_dir / GATHER_MARKER).exists()
 
 
 def list_briefs(ctx: RunContext) -> list[Path]:
@@ -48,38 +46,38 @@ def report_wishlist(ctx: RunContext) -> None:
                 if item and not item.lower().startswith("none"):
                     wanted.append(f"{brief.stem}: {truncate_inline(item, 200)}")
     if wanted:
-        ctx.emit_progress(f"Phase 0: scouts want {len(wanted)} paper(s) added to the library:")
+        ctx.emit_progress(f"Planning: scouts want {len(wanted)} paper(s) added to the library:")
         for w in wanted:
             ctx.emit_progress(f"  - {w}")
 
 
-def pass1(
+def plan_research(
     ctx: RunContext, roles: RoleRunner, goal: str, prepare_files: list[Path]
 ) -> ResearchRequests:
-    """Pass 1: Lead Architect -> RESEARCH_REQUESTS.yaml."""
-    pass1_ctx = WorkspaceContext(
+    """plan step: Lead Architect -> RESEARCH_REQUESTS.yaml."""
+    plan_ctx = WorkspaceContext(
         goal=goal,
         workspace_dir=ctx.workspace_dir,
         repo_root=ctx.repo_root,
         role_name="lead_architect",
-        node_id="phase0_pass1",
-        pass_name="pass1",
+        node_id="planning_plan",
+        pass_name="plan",
         task_prompt=(
             "Decompose the goal into scoped Literature, Code-Archaeology, "
             "and Data Profile requests."
         ),
         relevant_files=prepare_files,
     )
-    p1_res = roles.invoke("lead_architect", pass1_ctx)
-    if not p1_res.success:
-        raise RuntimeError(f"Lead Architect Pass 1 failed: {p1_res.error or p1_res.summary}")
+    plan_res = roles.invoke("lead_architect", plan_ctx)
+    if not plan_res.success:
+        raise RuntimeError(f"Lead Architect plan step failed: {plan_res.error or plan_res.summary}")
     ctx.check_budget()
 
     req_path = ctx.workspace_dir / "RESEARCH_REQUESTS.yaml"
     requests = load_research_requests(req_path)
     if requests.missing_sources:
         ctx.emit_progress(
-            f"Phase 0: architect reports {len(requests.missing_sources)} missing source(s) "
+            f"Planning: architect reports {len(requests.missing_sources)} missing source(s) "
             "(see missing_sources in RESEARCH_REQUESTS.yaml):"
         )
         for m in requests.missing_sources:
@@ -87,24 +85,24 @@ def pass1(
 
     ctx.decision_logger.log(
         DecisionLogEntry(
-            node_id="phase0_pass1",
+            node_id="planning_plan",
             agent_role="lead_architect",
-            proposal=p1_res.summary,
-            alternatives_rejected=p1_res.alternatives_rejected,
-            citations=p1_res.citations,
+            proposal=plan_res.summary,
+            alternatives_rejected=plan_res.alternatives_rejected,
+            citations=plan_res.citations,
         )
     )
     return requests
 
 
-def fanout(
+def gather_evidence(
     ctx: RunContext,
     roles: RoleRunner,
     goal: str,
     requests: ResearchRequests,
     repo_states: dict[str, RepoState],
 ) -> list[Path]:
-    """Parallel fan-out: Literature Scouts, Code-Archaeologists, Data Profiler."""
+    """Parallel gather step: Literature Scouts, Code-Archaeologists, Data Profiler."""
 
     def task(role: str, node_id: str, prompt: str, **metadata: object) -> WorkspaceContext:
         return WorkspaceContext(
@@ -124,7 +122,7 @@ def fanout(
                 "sub_literature_scout",
                 task(
                     "sub_literature_scout",
-                    f"phase0_lit_{lq.id}",
+                    f"planning_lit_{lq.id}",
                     f"{lq.topic}: {lq.query} (pinned_refs={lq.pinned_refs})",
                     query_id=lq.id,
                     pinned_refs=lq.pinned_refs,
@@ -141,7 +139,7 @@ def fanout(
                 "sub_code_archaeologist",
                 task(
                     "sub_code_archaeologist",
-                    f"phase0_rea_{cq.id}",
+                    f"planning_rea_{cq.id}",
                     f"{cq.feature}: {cq.query} (hints={cq.target_hints}{repo_suffix})",
                     query_id=cq.id,
                     target_hints=cq.target_hints,
@@ -159,7 +157,7 @@ def fanout(
                 "sub_data_profiler",
                 task(
                     "sub_data_profiler",
-                    "phase0_data_profile",
+                    "planning_data_profile",
                     f"Inspect paths={profile.data_paths}, trees={profile.expected_trees}.",
                     data_paths=profile.data_paths,
                 ),
@@ -169,11 +167,11 @@ def fanout(
         # Nothing to inspect: do not spend a turn, and do not let the profiler
         # go looking for data on its own (it has local execution, no sandbox).
         write_empty_data_profile(ctx, profile.notes)
-        ctx.emit_progress("Phase 0: no data paths requested; skipping the data profiler")
+        ctx.emit_progress("Planning: no data paths requested; skipping the data profiler")
 
     max_workers = max(1, ctx.thresholds_config.guardrails.max_parallel_subagents)
     ctx.emit_progress(
-        f"Phase 0 fan-out: launching {len(tasks)} sub-agent(s) (max_parallel={max_workers})"
+        f"Planning gather step: launching {len(tasks)} sub-agent(s) (max_parallel={max_workers})"
     )
     brief_files: list[Path] = []
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -196,9 +194,9 @@ def fanout(
                 )
             )
     ctx.check_budget()
-    marker = ctx.workspace_dir / FANOUT_MARKER
+    marker = ctx.workspace_dir / GATHER_MARKER
     marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text("fan-out finished\n", encoding="utf-8")
+    marker.write_text("gather step finished\n", encoding="utf-8")
     return brief_files
 
 

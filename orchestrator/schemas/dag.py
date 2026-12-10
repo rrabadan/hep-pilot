@@ -1,4 +1,4 @@
-"""Phase 0 Pass 2 / Execution DAG schemas (`DAG_PLAN.yaml`) and graph queries."""
+"""Planning synthesis step / Execution DAG schemas (`DAG_PLAN.yaml`) and graph queries."""
 
 from __future__ import annotations
 

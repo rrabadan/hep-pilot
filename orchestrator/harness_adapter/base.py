@@ -21,7 +21,7 @@ class WorkspaceContext:
     workspace_dir: Path
     repo_root: Path
     role_name: str
-    node_id: str = "phase0"
+    node_id: str = "planning"
     pass_name: str = ""
     task_prompt: str = ""
     relevant_files: list[Path] = field(default_factory=list)
@@ -119,7 +119,7 @@ def build_agent_prompt(
             "## Execution Constraints\n"
             "Do NOT spawn internal subagents or nested agent loops. "
             "Complete your assigned task directly and write your required workspace artifact(s); "
-            "Phase 0 fan-out and multi-role orchestration are owned exclusively by hep-pilot."
+            "Planning gather step and multi-role orchestration are owned exclusively by hep-pilot."
         )
     return "\n\n".join(parts)
 
@@ -131,10 +131,9 @@ class HarnessAdapter(ABC):
         self.config = config
 
     def estimate_cost(self, input_tokens: int, output_tokens: int) -> float:
-        return (
-            (input_tokens / 1_000_000.0) * self.config.input_cost_per_1m
-            + (output_tokens / 1_000_000.0) * self.config.output_cost_per_1m
-        )
+        return (input_tokens / 1_000_000.0) * self.config.input_cost_per_1m + (
+            output_tokens / 1_000_000.0
+        ) * self.config.output_cost_per_1m
 
     @abstractmethod
     def run_agent(
