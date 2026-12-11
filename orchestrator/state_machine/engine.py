@@ -103,6 +103,7 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         # The data profiler reads the datasets through `hep-run`, so with datasets the
         # environment is needed during Planning already.
         has_datasets = bool(analysis_input and analysis_input.datasets)
+        bootstrapped = False
         try:
             if not planning_only or has_datasets:  # fail before Planning spends money
                 self._check_environment_tool(analysis_input)
@@ -112,6 +113,7 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 )
                 if has_datasets:
                     self._bootstrap_environment(analysis_input)
+                    bootstrapped = True
                 finished = self.planning.run(
                     goal,
                     analysis_input=analysis_input,
@@ -144,7 +146,8 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 )
                 return plan
 
-            self._bootstrap_environment(analysis_input)
+            if not bootstrapped:
+                self._bootstrap_environment(analysis_input)
 
             if resume and approved_gate_set:
                 for node in plan.nodes:

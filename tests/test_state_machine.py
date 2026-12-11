@@ -978,3 +978,48 @@ def test_data_profiler_is_skipped_when_no_data_paths_requested(tmp_path: Path) -
     assert profile.startswith("Status: BLOCKED —")
     assert "no dataset yet" in profile
     assert not list((ws / "logs").glob("*data_profile*"))
+
+
+def test_gather_resume_scopes_finished_turns_and_query_matching(tmp_path: Path) -> None:
+    from orchestrator.harness_adapter import WorkspaceContext
+    from orchestrator.state_machine.context import RunContext
+    from orchestrator.state_machine.research import _blocked_outputs, _finished_turns
+
+    ws = tmp_path / "ws"
+    ctx = RunContext(
+        repo_root=tmp_path,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=McpServersConfig(),
+    )
+    (ws / "DECISION_LOG.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"node_id": "planning_lit_old", "agent_role": "sub_literature_scout"}),
+                json.dumps({"node_id": "planning_plan", "agent_role": "lead_architect"}),
+                json.dumps({"node_id": "planning_lit_fit", "agent_role": "sub_literature_scout"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert _finished_turns(ctx) == {"planning_lit_fit"}
+
+    briefs = ws / "research_briefs"
+    briefs.mkdir(parents=True)
+    for name in ("lit_fit.md", "lit_planning_lit_fit.md", "lit_fit_model.md"):
+        (briefs / name).write_text("Status: BLOCKED — missing\n", encoding="utf-8")
+
+    tctx = WorkspaceContext(
+        goal="g",
+        workspace_dir=ws,
+        repo_root=tmp_path,
+        role_name="sub_literature_scout",
+        node_id="planning_lit_fit",
+        metadata={"query_id": "fit"},
+    )
+    assert [p.name for p in _blocked_outputs(ctx, tctx)] == [
+        "lit_fit.md",
+        "lit_planning_lit_fit.md",
+    ]

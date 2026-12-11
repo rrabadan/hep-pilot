@@ -34,7 +34,7 @@ def list_briefs(ctx: RunContext) -> list[Path]:
 
 
 def _finished_turns(ctx: RunContext) -> set[str]:
-    """Node ids of gather turns that succeeded in an earlier run (from DECISION_LOG.jsonl)."""
+    """Node ids of gather turns from the latest Planning run (via DECISION_LOG.jsonl)."""
     path = ctx.workspace_dir / "DECISION_LOG.jsonl"
     done: set[str] = set()
     if not path.exists():
@@ -44,9 +44,19 @@ def _finished_turns(ctx: RunContext) -> set[str]:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(entry, dict) and str(entry.get("agent_role", "")).startswith("sub_"):
-            done.add(str(entry.get("node_id", "")))
+        if not isinstance(entry, dict):
+            continue
+        node_id = str(entry.get("node_id", ""))
+        if node_id == "planning_plan":
+            done.clear()
+        elif str(entry.get("agent_role", "")).startswith("sub_"):
+            done.add(node_id)
     return done
+
+
+def _brief_matches_query(stem: str, query_id: str) -> bool:
+    """True if `stem` corresponds to `query_id` (exact or `<prefix>_<query_id>`)."""
+    return bool(query_id) and (stem == query_id or stem.endswith(f"_{query_id}"))
 
 
 def _blocked_outputs(ctx: RunContext, tctx: WorkspaceContext) -> list[Path]:
@@ -55,7 +65,7 @@ def _blocked_outputs(ctx: RunContext, tctx: WorkspaceContext) -> list[Path]:
         candidates = [ctx.workspace_dir / "DATA_PROFILE.md"]
     else:  # brief names vary (lit_<id>.md, lit_planning_lit_<id>.md): match on the query id
         query_id = str(tctx.metadata.get("query_id", ""))
-        candidates = [b for b in list_briefs(ctx) if query_id and query_id in b.stem]
+        candidates = [b for b in list_briefs(ctx) if _brief_matches_query(b.stem, query_id)]
     return [p for p in candidates if p.exists() and brief_is_blocked(p)]
 
 
@@ -63,7 +73,7 @@ def _unattributed_blocked(ctx: RunContext, tasks: list[tuple[str, WorkspaceConte
     """True if some BLOCKED brief cannot be traced to any turn (then nothing is reused)."""
     query_ids = [str(t.metadata.get("query_id", "")) for _, t in tasks]
     return any(
-        brief_is_blocked(b) and not any(q and q in b.stem for q in query_ids)
+        brief_is_blocked(b) and not any(_brief_matches_query(b.stem, q) for q in query_ids)
         for b in list_briefs(ctx)
     )
 
@@ -214,10 +224,13 @@ def gather_evidence(
 
     if reuse_finished and not _unattributed_blocked(ctx, tasks):
         finished = _finished_turns(ctx)
+        has_briefs = bool(list_briefs(ctx))
+        has_profile = (ctx.workspace_dir / "DATA_PROFILE.md").is_file()
         rerun: list[tuple[str, WorkspaceContext]] = []
         for role, tctx in tasks:
             blocked = _blocked_outputs(ctx, tctx)
-            if tctx.node_id in finished and not blocked:
+            output_present = has_profile if role == "sub_data_profiler" else has_briefs
+            if tctx.node_id in finished and not blocked and output_present:
                 continue
             for path in blocked:  # a fresh turn may name its brief differently
                 if path.name != "DATA_PROFILE.md":
