@@ -1,7 +1,8 @@
 # First real check: always run the Tier-2 reviewer (no Tier-1 auto-approve), tight caps.
 tier1:
-  auto_approve_threshold: 1.01   # unreachable: every node that passes Tier-1 goes to the reviewer
+  auto_approve_threshold: 0.90
   escalate_threshold: 0.50
+  require_tier2_review: true
   evaluator: heuristic
   timeout_seconds: 60
 

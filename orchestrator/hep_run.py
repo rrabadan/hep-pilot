@@ -75,6 +75,23 @@ def _append_log(workspace: Path, node_id: str, record: dict[str, object]) -> Non
         click.echo(f"hep-run: could not write command log: {exc}", err=True)
 
 
+def _run_env(workspace: Path) -> dict[str, str] | None:
+    """Prepend `<workspace>/src` to `PYTHONPATH` when that directory exists."""
+    src_dir = workspace / "src"
+    if not src_dir.is_dir():
+        return None
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "").strip()
+    src_str = str(src_dir.resolve())
+    if existing:
+        parts = existing.split(os.pathsep)
+        if src_str not in parts:
+            env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing}"
+    else:
+        env["PYTHONPATH"] = src_str
+    return env
+
+
 def _execute(
     argv: list[str],
     *,
@@ -87,8 +104,9 @@ def _execute(
 ) -> int:
     start = time.monotonic()
     timed_out = False
+    sub_env = _run_env(workspace) if kind == "run" else None
     try:
-        proc = subprocess.Popen(argv, cwd=str(cwd), start_new_session=True)
+        proc = subprocess.Popen(argv, cwd=str(cwd), env=sub_env, start_new_session=True)
     except OSError as exc:
         click.echo(f"hep-run: cannot start {argv[0]!r}: {exc}", err=True)
         return 127

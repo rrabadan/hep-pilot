@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from orchestrator.decision_gate import GateDecision
@@ -20,6 +21,14 @@ from orchestrator.schemas import (
     save_dag_plan,
 )
 from orchestrator.state_machine.context import dedupe_existing_paths, truncate_inline
+from orchestrator.state_machine.regression import latest_phase_snapshot, snapshot_text_files
+
+
+def _now_fs_clock() -> float:
+    """Timestamp matching Linux filesystem mtime granularity (`CLOCK_REALTIME_COARSE`)."""
+    if hasattr(time, "clock_gettime") and hasattr(time, "CLOCK_REALTIME_COARSE"):
+        return time.clock_gettime(time.CLOCK_REALTIME_COARSE)
+    return time.time()
 
 
 class NodeRunnerMixin:
@@ -43,6 +52,9 @@ class NodeRunnerMixin:
                         p for p in dep_dir.iterdir() if p.is_file() and not p.name.startswith(".")
                     )
                 )
+            review_file = dep_dir / f"REVIEW_{dep_id}.md"
+            if review_file.is_file():
+                collected.append(review_file)
         return collected
 
     def _execute_single_node(
@@ -68,6 +80,16 @@ class NodeRunnerMixin:
             for t in parse_regression_tickets(tickets_path)
             if t.status == "open" and t.target_node == node.id
         ]
+        prev_snapshot = latest_phase_snapshot(self.ctx.workspace_dir, node.id)
+        prev_snapshot_files = snapshot_text_files(prev_snapshot) if prev_snapshot else []
+        has_approved_descendants = any(
+            plan.get_node(nid).status == NodeStatus.APPROVED
+            for nid in plan.downstream_nodes(node.id)
+        )
+        is_inplace = has_approved_descendants or any(
+            not t.effective_invalidates_outputs() for t in open_tickets
+        )
+
         briefs_dir = self.ctx.workspace_dir / "research_briefs"
         relevant = dedupe_existing_paths(
             [
@@ -77,6 +99,7 @@ class NodeRunnerMixin:
                 self.ctx.workspace_dir / "INDEXED_REFERENCES.yaml",
                 *(sorted(briefs_dir.glob("*.md")) if briefs_dir.exists() else []),
                 *self._collect_upstream_deliverables(plan, node),
+                *prev_snapshot_files,
             ]
         )
         review_path = phase_dir / f"REVIEW_{node.id}.md"
@@ -92,17 +115,24 @@ class NodeRunnerMixin:
                 )
             retry_feedback = "\n".join(fb_lines)
 
+        impl_task_prompt = f"{node.name}: {node.description}\nDeliverables: {node.deliverables}"
+        if prev_snapshot is not None:
+            impl_task_prompt += (
+                f"\nRe-run context: previous snapshot is at {prev_snapshot} (text files in "
+                "relevant_files). Reuse working code/data, edit incrementally, keep fixed seeds."
+            )
         impl_ctx = WorkspaceContext(
             goal=plan.goal,
             workspace_dir=self.ctx.workspace_dir,
             repo_root=self.ctx.repo_root,
             role_name="implementer",
             node_id=node.id,
-            task_prompt=f"{node.name}: {node.description}\nDeliverables: {node.deliverables}",
+            task_prompt=impl_task_prompt,
             relevant_files=relevant,
             open_tickets=open_tickets,
             retry_feedback=retry_feedback,
         )
+        attempt_started_at = _now_fs_clock()
         impl_res = self.roles.invoke("implementer", impl_ctx)
         self.ctx.check_budget()
 
@@ -119,6 +149,9 @@ class NodeRunnerMixin:
             phase_dir=phase_dir,
             methodology_excerpt=methodology_text,
             mode=self.ctx.mode,
+            attempt_started_at=attempt_started_at,
+            enforce_deliverable_freshness=not is_inplace,
+            force_tier2_review=is_inplace,
         )
         node.last_confidence = t1_eval.confidence
         self.ctx.emit_progress(
@@ -185,9 +218,11 @@ class NodeRunnerMixin:
                 spec_path,
                 self.ctx.workspace_dir / "DATA_PROFILE.md",
                 self.ctx.workspace_dir / "INDEXED_REFERENCES.yaml",
+                *(sorted(briefs_dir.glob("*.md")) if briefs_dir.exists() else []),
                 *deliverable_paths,
                 phase_dir / "smoke_test.log",
                 *self._collect_upstream_deliverables(plan, node),
+                *prev_snapshot_files,
             ]
         )
         t1_lines = [
@@ -196,17 +231,29 @@ class NodeRunnerMixin:
         ]
         if t1_eval.findings:
             t1_lines.append(f"Tier-1 findings: {'; '.join(t1_eval.findings)}")
+        rev_task_prompt = (
+            f"Audit node '{node.id}' deliverables against METHODOLOGY_SPEC.md, "
+            "citations, and plots. Emit REVIEW_<node>.md and append any upstream "
+            "defects to REGRESSION_TICKETS.md.\n" + "\n".join(t1_lines)
+        )
+        if prev_snapshot is not None:
+            rev_task_prompt += (
+                f"\nRe-run comparison required: compare against previous snapshot at "
+                f"{prev_snapshot} (in relevant_files) and include a "
+                "`## Comparison with previous result` section in REVIEW_<node>.md."
+            )
+            if has_approved_descendants:
+                rev_task_prompt += (
+                    "\nThis is an in-place fix with approved descendants: include a line "
+                    "`Downstream impact: NONE` or `Downstream impact: CHANGED`."
+                )
         rev_ctx = WorkspaceContext(
             goal=plan.goal,
             workspace_dir=self.ctx.workspace_dir,
             repo_root=self.ctx.repo_root,
             role_name="adversarial_reviewer",
             node_id=node.id,
-            task_prompt=(
-                f"Audit node '{node.id}' deliverables against METHODOLOGY_SPEC.md, "
-                "citations, and plots. Emit REVIEW_<node>.md and append any upstream "
-                "defects to REGRESSION_TICKETS.md.\n" + "\n".join(t1_lines)
-            ),
+            task_prompt=rev_task_prompt,
             relevant_files=reviewer_relevant,
             metadata={
                 "tier1_confidence": t1_eval.confidence,
@@ -223,57 +270,78 @@ class NodeRunnerMixin:
         new_tickets = [
             t for t in post_tickets if t.status == "open" and t.ticket_id not in pre_open_ids
         ]
-        if new_tickets:
-            self._handle_regression(
-                plan=plan,
-                source_node=node,
-                tickets=new_tickets,
-                dag_path=dag_path,
-                confidence=t1_eval.confidence,
-                rev_res=rev_res,
-            )
-            return
-
         file_verdict = parse_review_verdict(review_path)
         meta_verdict = str(rev_res.metadata.get("verdict", "")).strip().lower() or None
         # Fail closed: if either source is non-approved, that wins (file preferred).
         found = [v for v in (file_verdict, meta_verdict) if v]
         non_approved = [v for v in found if v != "approved"]
         verdict = non_approved[0] if non_approved else ("approved" if found else None)
-        if not rev_res.success or verdict != "approved":
-            if not rev_res.success:
-                reason = f"Tier-2 reviewer failed: {rev_res.error or rev_res.summary}"
-            elif verdict is None:
-                reason = (
-                    f"Tier-2 reviewer did not emit a valid Verdict in {review_path.name} "
-                    f"(summary: {rev_res.summary})"
-                )
-            elif verdict == "regressed":
-                reason = (
-                    f"Tier-2 reviewer returned REGRESSED in {review_path.name} without appending "
-                    f"a new open ticket to REGRESSION_TICKETS.md (summary: {rev_res.summary})"
-                )
-            else:
-                reason = f"Tier-2 reviewer verdict '{verdict.upper()}': {rev_res.summary}"
-            self._handle_retry(
+
+        if new_tickets:
+            full_invalidation = self._apply_ticket_routing(
+                plan=plan,
+                source_node=node,
+                tickets=new_tickets,
+                verdict=verdict,
+                rev_success=rev_res.success,
+                dag_path=dag_path,
+                confidence=t1_eval.confidence,
+                rev_res=rev_res,
+            )
+            if full_invalidation:
+                return
+
+        if rev_res.success and verdict == "approved":
+            self._approve_node(
                 plan=plan,
                 node=node,
                 dag_path=dag_path,
+                phase_dir=phase_dir,
+                tickets_path=tickets_path,
                 impl_res=impl_res,
                 confidence=t1_eval.confidence,
-                reason=reason,
+                tier2_verdict="approved",
+                exclude_ticket_ids={t.ticket_id for t in new_tickets},
+                review_path=review_path,
+                prev_snapshot=prev_snapshot,
             )
             return
 
-        self._approve_node(
+        if rev_res.success and verdict == "regressed" and new_tickets:
+            review_path.unlink(missing_ok=True)
+            self.ctx.approved_gates.discard(node.id)
+            node.status = NodeStatus.PENDING
+            node.last_error = (
+                f"Re-queued after upstream in-place ticket(s): "
+                f"{', '.join(t.ticket_id for t in new_tickets)}."
+            )
+            save_dag_plan(plan, dag_path)
+            self.ctx.emit_progress(
+                f"[{node.id}] re-queued PENDING after in-place regression (no retry counted)"
+            )
+            return
+
+        if not rev_res.success:
+            reason = f"Tier-2 reviewer failed: {rev_res.error or rev_res.summary}"
+        elif verdict is None:
+            reason = (
+                f"Tier-2 reviewer did not emit a valid Verdict in {review_path.name} "
+                f"(summary: {rev_res.summary})"
+            )
+        elif verdict == "regressed":
+            reason = (
+                f"Tier-2 reviewer returned REGRESSED in {review_path.name} without appending "
+                f"a new open ticket to REGRESSION_TICKETS.md (summary: {rev_res.summary})"
+            )
+        else:
+            reason = f"Tier-2 reviewer verdict '{verdict.upper()}': {rev_res.summary}"
+        self._handle_retry(
             plan=plan,
             node=node,
             dag_path=dag_path,
-            phase_dir=phase_dir,
-            tickets_path=tickets_path,
             impl_res=impl_res,
             confidence=t1_eval.confidence,
-            tier2_verdict="approved",
+            reason=reason,
         )
 
     def _approve_node(
@@ -287,11 +355,14 @@ class NodeRunnerMixin:
         impl_res: AgentResult,
         confidence: float,
         tier2_verdict: str,
+        exclude_ticket_ids: set[str] | None = None,
+        review_path: Path | None = None,
+        prev_snapshot: Path | None = None,
     ) -> None:
         node.status = NodeStatus.APPROVED
         node.last_error = None
         save_dag_plan(plan, dag_path)
-        mark_tickets_resolved(node.id, tickets_path)
+        mark_tickets_resolved(node.id, tickets_path, exclude_ids=exclude_ticket_ids)
 
         self.ctx.decision_logger.log(
             DecisionLogEntry(
@@ -316,6 +387,13 @@ class NodeRunnerMixin:
         self.ctx.emit_progress(
             f"[{node.id}] APPROVED ({tier2_verdict}, confidence={confidence:.2f}, "
             f"total=${self.ctx.total_cost:.4f})"
+        )
+        self._handle_inplace_approval_impact(
+            plan=plan,
+            node=node,
+            review_path=review_path or (phase_dir / f"REVIEW_{node.id}.md"),
+            dag_path=dag_path,
+            prev_snapshot=prev_snapshot,
         )
 
     def _handle_retry(

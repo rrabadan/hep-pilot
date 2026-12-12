@@ -193,3 +193,72 @@ def test_tier1_rejects_deliverable_marked_blocked(tmp_path: Path) -> None:
     assert ev.confidence <= 0.30
     assert ev.decision == GateDecision.RETRY
     assert "BLOCKED" in ev.rationale
+
+
+def test_p0_shipped_thresholds_always_escalates_to_tier2(tmp_path: Path) -> None:
+    from orchestrator.schemas import load_thresholds_config
+
+    repo_root = Path(__file__).resolve().parent.parent
+    cfg = load_thresholds_config(repo_root / "config" / "thresholds.yaml")
+    gate = DecisionGate(cfg.tier1)
+    node = DagNode(id="n1", name="N1", description="d", deliverables=["out.json"])
+    (tmp_path / "out.json").write_text('{"ok": true}', encoding="utf-8")
+    (tmp_path / "smoke_test.log").write_text("ok", encoding="utf-8")
+
+    ev = gate.evaluate(
+        node=node,
+        agent_result=AgentResult(success=True, summary="ok", citations=["core §1"]),
+        phase_dir=tmp_path,
+        methodology_excerpt="spec",
+        mode="autonomous",
+    )
+    assert ev.confidence == 1.0
+    assert ev.decision == GateDecision.ESCALATE_TIER2
+
+
+def test_p0_execution_evidence_requires_current_attempt_and_skips_malformed(
+    tmp_path: Path,
+) -> None:
+    import os
+    import time
+    from datetime import UTC, datetime
+
+    gate = DecisionGate(Tier1Config())
+    node = DagNode(id="n1", name="N1", description="d", deliverables=["out.json"])
+    (tmp_path / "out.json").write_text('{"ok": true}', encoding="utf-8")
+    smoke = tmp_path / "smoke_test.log"
+    smoke.write_text("old ok", encoding="utf-8")
+
+    now = time.time()
+    old_ts = now - 30.0
+    os.utime(smoke, (old_ts, old_ts))
+    old_iso = datetime.fromtimestamp(old_ts, tz=UTC).isoformat(timespec="seconds")
+    now_iso = datetime.fromtimestamp(now, tz=UTC).isoformat(timespec="seconds")
+    (tmp_path / "commands.jsonl").write_text(
+        "\n".join(
+            [
+                "{malformed json",
+                json.dumps(
+                    {"timestamp": old_iso, "kind": "run", "exit_code": 0, "timed_out": False}
+                ),
+                json.dumps(
+                    {"timestamp": now_iso, "kind": "run", "exit_code": 1, "timed_out": False}
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ev = gate.evaluate(
+        node=node,
+        agent_result=AgentResult(success=True, summary="ok", citations=["core §1"]),
+        phase_dir=tmp_path,
+        methodology_excerpt="spec",
+        mode="autonomous",
+        attempt_started_at=now - 1.0,
+    )
+    # Missing fresh pass (-0.15) and latest current-attempt failure (-0.20) -> 0.65
+    assert ev.confidence == 0.65
+    assert any("No fresh smoke_test.log" in f for f in ev.findings)
+    assert any("Latest hep-run command failed" in f for f in ev.findings)

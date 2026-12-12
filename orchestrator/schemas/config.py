@@ -49,6 +49,7 @@ class Tier1Config(BaseModel):
 
     auto_approve_threshold: float = 0.90
     escalate_threshold: float = 0.50
+    require_tier2_review: bool = False
     evaluator: Literal["heuristic", "gemini"] = "heuristic"
     gemini_model: str = "gemini-2.5-flash"
     timeout_seconds: int = 60
