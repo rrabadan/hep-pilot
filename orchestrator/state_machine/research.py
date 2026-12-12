@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from orchestrator.blocked import brief_is_blocked
 from orchestrator.harness_adapter import (
     WorkspaceContext,
 )
@@ -29,6 +31,51 @@ def gather_complete(ctx: RunContext) -> bool:
 def list_briefs(ctx: RunContext) -> list[Path]:
     briefs_dir = ctx.workspace_dir / "research_briefs"
     return sorted(briefs_dir.glob("*.md")) if briefs_dir.exists() else []
+
+
+def _finished_turns(ctx: RunContext) -> set[str]:
+    """Node ids of gather turns from the latest Planning run (via DECISION_LOG.jsonl)."""
+    path = ctx.workspace_dir / "DECISION_LOG.jsonl"
+    done: set[str] = set()
+    if not path.exists():
+        return done
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        node_id = str(entry.get("node_id", ""))
+        if node_id == "planning_plan":
+            done.clear()
+        elif str(entry.get("agent_role", "")).startswith("sub_"):
+            done.add(node_id)
+    return done
+
+
+def _brief_matches_query(stem: str, query_id: str) -> bool:
+    """True if `stem` corresponds to `query_id` (exact or `<prefix>_<query_id>`)."""
+    return bool(query_id) and (stem == query_id or stem.endswith(f"_{query_id}"))
+
+
+def _blocked_outputs(ctx: RunContext, tctx: WorkspaceContext) -> list[Path]:
+    """Outputs of an earlier run of this turn that are marked BLOCKED."""
+    if tctx.role_name == "sub_data_profiler":
+        candidates = [ctx.workspace_dir / "DATA_PROFILE.md"]
+    else:  # brief names vary (lit_<id>.md, lit_planning_lit_<id>.md): match on the query id
+        query_id = str(tctx.metadata.get("query_id", ""))
+        candidates = [b for b in list_briefs(ctx) if _brief_matches_query(b.stem, query_id)]
+    return [p for p in candidates if p.exists() and brief_is_blocked(p)]
+
+
+def _unattributed_blocked(ctx: RunContext, tasks: list[tuple[str, WorkspaceContext]]) -> bool:
+    """True if some BLOCKED brief cannot be traced to any turn (then nothing is reused)."""
+    query_ids = [str(t.metadata.get("query_id", "")) for _, t in tasks]
+    return any(
+        brief_is_blocked(b) and not any(_brief_matches_query(b.stem, q) for q in query_ids)
+        for b in list_briefs(ctx)
+    )
 
 
 def report_wishlist(ctx: RunContext) -> None:
@@ -101,8 +148,14 @@ def gather_evidence(
     goal: str,
     requests: ResearchRequests,
     repo_states: dict[str, RepoState],
+    *,
+    reuse_finished: bool = False,
 ) -> list[Path]:
-    """Parallel gather step: Literature Scouts, Code-Archaeologists, Data Profiler."""
+    """Parallel gather step: Literature Scouts, Code-Archaeologists, Data Profiler.
+
+    With `reuse_finished` (a resumed run), turns that succeeded before and left no BLOCKED
+    output are not run again; only missing or BLOCKED ones are.
+    """
 
     def task(role: str, node_id: str, prompt: str, **metadata: object) -> WorkspaceContext:
         return WorkspaceContext(
@@ -168,6 +221,27 @@ def gather_evidence(
         # go looking for data on its own (it has local execution, no sandbox).
         write_empty_data_profile(ctx, profile.notes)
         ctx.emit_progress("Planning: no data paths requested; skipping the data profiler")
+
+    if reuse_finished and not _unattributed_blocked(ctx, tasks):
+        finished = _finished_turns(ctx)
+        has_briefs = bool(list_briefs(ctx))
+        has_profile = (ctx.workspace_dir / "DATA_PROFILE.md").is_file()
+        rerun: list[tuple[str, WorkspaceContext]] = []
+        for role, tctx in tasks:
+            blocked = _blocked_outputs(ctx, tctx)
+            output_present = has_profile if role == "sub_data_profiler" else has_briefs
+            if tctx.node_id in finished and not blocked and output_present:
+                continue
+            for path in blocked:  # a fresh turn may name its brief differently
+                if path.name != "DATA_PROFILE.md":
+                    path.unlink()
+            rerun.append((role, tctx))
+        if len(rerun) < len(tasks):
+            ctx.emit_progress(
+                f"Planning: reusing {len(tasks) - len(rerun)} finished sub-agent output(s); "
+                f"running {len(rerun)} again"
+            )
+        tasks = rerun
 
     max_workers = max(1, ctx.thresholds_config.guardrails.max_parallel_subagents)
     ctx.emit_progress(

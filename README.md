@@ -137,7 +137,7 @@ environment:
   pypi_dependencies: ["uproot>=5"]
 ```
 
-When the DAG starts (not during Planning), the orchestrator creates the standard project files at the workspace root (`pixi.toml` + `pixi.lock` + `.pixi/`, or `pyproject.toml` + `uv.lock` + `.venv/`) and installs them, so `cd <workspace> && pixi shell` works by hand; an existing manifest is never overwritten, so `--resume` keeps packages agents added. The workspace is its own git repo: the manifest and lock are committed, the materialized `.pixi/` or `.venv/` is not, and each `provenance.jsonl` entry records `env_lock_hash`.
+When `datasets` are declared (for the data profiler) or otherwise when the DAG starts, the orchestrator creates the standard project files at the workspace root (`pixi.toml` + `pixi.lock` + `.pixi/`, or `pyproject.toml` + `uv.lock` + `.venv/`) and installs them, so `cd <workspace> && pixi shell` works by hand; an existing manifest is never overwritten, so `--resume` keeps packages agents added. The workspace is its own git repo: the manifest and lock are committed, the materialized `.pixi/` or `.venv/` is not, and each `provenance.jsonl` entry records `env_lock_hash`.
 
 Agents use two wrappers (the orchestrator puts them on `PATH` and sets `HEP_WORKSPACE`, `HEP_NODE_ID`, `HEP_ROLE`, `HEP_MAX_COMMAND_SECONDS`):
 

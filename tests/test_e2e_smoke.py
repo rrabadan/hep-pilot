@@ -230,6 +230,25 @@ def test_stop_after_plan_then_resume_runs_gather_from_edited_requests(tmp_path: 
     assert (ws / "DAG_PLAN.yaml").is_file()
 
 
+def test_resume_reruns_only_blocked_gather_turns(tmp_path: Path) -> None:
+    ws, manifest = tmp_path / "ws", tmp_path / "in.yaml"
+    _write_manifest(manifest, datasets=True)
+    base = ["run", "--input", str(manifest), "--adapter", "mock", "--workspace", str(ws)]
+    assert CliRunner().invoke(main, [*base, "--stop-after", "gather"]).exit_code == 0
+    # As if the profiler could not read the data: its profile is BLOCKED, gather not done.
+    (ws / "research_briefs" / ".gather_complete").unlink()
+    (ws / "DATA_PROFILE.md").write_text("Status: BLOCKED — data unreadable\n", encoding="utf-8")
+    before = {p.name for p in (ws / "logs").glob("*.log")}
+
+    res = CliRunner().invoke(main, [*base, "--planning-only", "--resume"])
+    assert res.exit_code == 0, res.output
+    assert "reusing" in res.stderr and "running 1 again" in res.stderr
+    new = [p.name for p in (ws / "logs").glob("*.log") if p.name not in before]
+    gathered = [n for n in new if "synthesize" not in n]
+    assert len(gathered) == 1 and "planning_data_profile" in gathered[0]
+    assert (ws / "DAG_PLAN.yaml").is_file()
+
+
 def test_resume_rejects_invalid_hand_edited_requests_before_spending(tmp_path: Path) -> None:
     ws, manifest = tmp_path / "ws", tmp_path / "in.yaml"
     _write_manifest(manifest, datasets=True)

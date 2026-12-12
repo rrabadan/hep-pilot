@@ -100,13 +100,20 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         dag_path = self.ctx.workspace_dir / "DAG_PLAN.yaml"
         spec_path = self.ctx.workspace_dir / "METHODOLOGY_SPEC.md"
 
+        # The data profiler reads the datasets through `hep-run`, so with datasets the
+        # environment is needed during Planning already.
+        has_datasets = bool(analysis_input and analysis_input.datasets)
+        bootstrapped = False
         try:
-            if not planning_only:  # fail before Planning spends money, not after
+            if not planning_only or has_datasets:  # fail before Planning spends money
                 self._check_environment_tool(analysis_input)
             if not (resume and dag_path.exists() and spec_path.exists()):
                 self.ctx.emit_progress(
                     f"Planning: starting (mode={self.ctx.mode}, workspace={self.ctx.workspace_dir})"
                 )
+                if has_datasets:
+                    self._bootstrap_environment(analysis_input)
+                    bootstrapped = True
                 finished = self.planning.run(
                     goal,
                     analysis_input=analysis_input,
@@ -139,7 +146,8 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 )
                 return plan
 
-            self._bootstrap_environment(analysis_input)
+            if not bootstrapped:
+                self._bootstrap_environment(analysis_input)
 
             if resume and approved_gate_set:
                 for node in plan.nodes:
@@ -180,9 +188,10 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 )
 
     def _bootstrap_environment(self, analysis_input: AnalysisInput | None) -> None:
-        """Create/refresh the analysis environment before any node runs (idempotent).
+        """Create/refresh the analysis environment (idempotent).
 
-        Planning needs no environment; implementers do, through `hep-run`.
+        Implementers need it, through `hep-run`; so does the data profiler when datasets
+        are declared.
         """
         if analysis_input is None:
             return

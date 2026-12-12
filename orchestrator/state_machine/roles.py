@@ -78,6 +78,10 @@ def resolve_mcps_for_role(
     )
 
 
+# Roles that read the datasets: their sessions may open the data folders.
+DATA_ROLES = frozenset({"sub_data_profiler", "implementer", "adversarial_reviewer"})
+
+
 class RoleRunner:
     """Runs one agent turn: role prompt, skills, MCP servers, adapter, transcript and cost."""
 
@@ -123,6 +127,8 @@ class RoleRunner:
             "max_command_seconds",
             self.ctx.thresholds_config.guardrails.max_local_command_seconds,
         )
+        if role_name in DATA_ROLES:
+            ctx.metadata.setdefault("data_dirs", self.ctx.data_dirs())
         adapter = self._adapter_for(role_name)
         adapter_name = self.ctx.override_adapter or adapter.config.adapter
         role_prompt = self._load_role_prompt(role_name)

@@ -105,7 +105,7 @@ class PlanningRunner:
         else:
             if resuming:
                 ctx.emit_progress("Planning: running the sub-agent gather step")
-            gather_evidence(ctx, roles, goal, requests, repo_states)
+            gather_evidence(ctx, roles, goal, requests, repo_states, reuse_finished=resuming)
             # A BLOCKED output must be gathered again once its inputs are fixed.
             if not self._blockers(has_datasets):
                 mark_gather_complete(ctx)
