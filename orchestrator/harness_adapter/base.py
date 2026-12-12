@@ -46,6 +46,11 @@ def build_hep_env(
     limit = ctx.metadata.get("max_command_seconds")
     if isinstance(limit, int) and limit > 0:
         env["HEP_MAX_COMMAND_SECONDS"] = str(limit)
+    digests = ctx.metadata.get("blinded_digests")
+    if isinstance(digests, (list, tuple)) and digests:
+        env["HEP_BLINDED_DIGESTS"] = os.pathsep.join(str(d) for d in digests if d)
+    else:
+        env["HEP_BLINDED_DIGESTS"] = ""
     bin_dir = str(Path(sys.executable).parent)
     path = (os.environ if base_env is None else base_env).get("PATH", "")
     if bin_dir not in path.split(os.pathsep):
