@@ -1723,7 +1723,12 @@ def test_p1a_blinding_guards(
                 ["cat", str(sig_file)],
                 env=build_hep_env(ctx, {}),
             )
-        return AgentResult(success=True, summary="done", citations=["core §1"])
+        return AgentResult(
+            success=True,
+            summary="done",
+            citations=["core §1"],
+            metadata={"tier1_confidence_override": 1.0},
+        )
 
     def rev_h(role_prompt, ctx, skills, mcps):
         nonlocal rev_calls
@@ -1742,7 +1747,7 @@ def test_p1a_blinding_guards(
         repo_root=repo_root,
         workspace_dir=ws,
         harnesses_config=_mock_harnesses(),
-        thresholds_config=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=False)),
         mcp_config=McpServersConfig(),
         mode="autonomous",
         override_adapter="mock",

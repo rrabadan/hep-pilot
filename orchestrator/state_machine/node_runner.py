@@ -193,7 +193,7 @@ class NodeRunnerMixin:
             mode=self.ctx.mode,
             attempt_started_at=attempt_started_at,
             enforce_deliverable_freshness=not is_inplace,
-            force_tier2_review=is_inplace,
+            force_tier2_review=is_inplace or (self.ctx.blinding_active and not node_unblinded),
             is_unblinded=node_unblinded,
         )
         node.last_confidence = t1_eval.confidence
