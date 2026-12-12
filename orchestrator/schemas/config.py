@@ -60,6 +60,7 @@ class GuardrailsConfig(BaseModel):
 
     max_retries_per_node: int = 3
     max_regressions_per_node: int = 3
+    max_spec_amendments: int = 3
     max_total_cost_usd: float = 25.0
     max_parallel_subagents: int = 4
     max_local_command_seconds: int = 1800

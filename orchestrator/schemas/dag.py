@@ -32,6 +32,7 @@ class DagNode(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     deliverables: list[str] = Field(default_factory=list)
     human_gate: bool = False
+    requires_unblinded_data: bool = False
     status: NodeStatus = NodeStatus.PENDING
     retries: int = 0
     regression_count: int = 0
@@ -94,7 +95,32 @@ class DagPlan(BaseModel):
 
         if visited != len(self.nodes):
             raise ValueError("Cycle detected in DAG_PLAN.yaml")
+
+        for node in self.nodes:
+            if node.requires_unblinded_data and not node.human_gate:
+                raise ValueError(
+                    f"Node '{node.id}' sets requires_unblinded_data=True and must set "
+                    "human_gate=True."
+                )
         return self
+
+    def ancestors(self, node_id: str) -> list[str]:
+        """Return all transitive ancestor node IDs in topological order."""
+        target = self.get_node(node_id)
+        seen: set[str] = set()
+        queue = deque(target.depends_on)
+        while queue:
+            curr = queue.popleft()
+            if curr not in seen:
+                seen.add(curr)
+                queue.extend(self.get_node(curr).depends_on)
+        return [nid for nid in self.topological_order() if nid in seen]
+
+    def is_unblinded_node(self, node_id: str) -> bool:
+        """True iff `node_id` or any transitive ancestor sets `requires_unblinded_data`."""
+        if self.get_node(node_id).requires_unblinded_data:
+            return True
+        return any(self.get_node(aid).requires_unblinded_data for aid in self.ancestors(node_id))
 
     def get_node(self, node_id: str) -> DagNode:
         """Return node by ID or raise KeyError."""

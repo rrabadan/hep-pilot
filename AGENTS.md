@@ -11,7 +11,7 @@ This repository implements a harness-agnostic autonomous High Energy Physics (HE
    - Distinguish pinned **Core References** (`tier: core`) from **Broad Literature** (`tier: broad`). Core References govern baseline selections unless explicitly justified in `DECISION_LOG.jsonl`.
 4. **Role & Tool Boundaries:**
    MCP servers are independent external projects registered in `config/mcp_servers.json` by `category` (`knowledgebase`, `code_archaeology`, `compute`, `custom`) and `access` (`read_only`, `read_write`), and bound dynamically to roles:
-   - `lead_architect`: Synthesizes `RESEARCH_REQUESTS.yaml` (plan step) and `METHODOLOGY_SPEC.md` + `DAG_PLAN.yaml` (synthesis step). Uses no knowledgebase/code/compute MCP servers directly and delegates exploration to ephemeral sub-agents; the only server it may be bound to is a read-only `pdg` constants server (explicit `mcp_servers: [pdg]` in `harnesses.yaml`).
+   - `lead_architect`: Synthesizes `RESEARCH_REQUESTS.yaml` (plan step), `METHODOLOGY_SPEC.md` + `DAG_PLAN.yaml` (synthesis step), and mid-run `## Amendment <N>` updates (amend step on `NEEDS_AMENDMENT`). Uses no knowledgebase/code/compute MCP servers directly and delegates exploration to ephemeral sub-agents; the only server it may be bound to is a read-only `pdg` constants server (explicit `mcp_servers: [pdg]` in `harnesses.yaml`).
    - `sub_literature_scout`: Uses `knowledgebase` MCP servers (read-only over an existing literature store — PageIndex, standard RAG, GraphRAG, etc.) + `literature-synthesis` skill; writes `research_briefs/lit_<id>.md`.
    - `sub_code_archaeologist`: Uses `code_archaeology` MCP servers (read-only, e.g., GitHub / GitLab MCP) + `repo-reverse-engineer` skill; writes `research_briefs/rea_<id>.md`.
    - `sub_data_profiler`: Uses `compute` MCP servers restricted to `read_only` access to inspect ntuples & compute environment; writes `DATA_PROFILE.md`.
@@ -21,13 +21,13 @@ This repository implements a harness-agnostic autonomous High Energy Physics (HE
 
 ## 2. Workspace Artifact Contracts
 
-- `ANALYSIS_INPUT.yaml`: Snapshot of the user-provided `--input` manifest (goal, `references.core`/`broad`, `reference_repos`, `datasets`).
+- `ANALYSIS_INPUT.yaml`: Snapshot of the user-provided `--input` manifest (goal, `references.core`/`broad`, `reference_repos`, `datasets` with optional `blinded: true` / `blinded_view`, where blinded `path` values are redacted to `"<blinded>"` inside the workspace; use absolute paths for blinded datasets).
 - `INDEXED_REFERENCES.yaml`: Planning Pre-Flight mapping from `ANALYSIS_INPUT.yaml` references to resolved `doc_id`s (via any configured `knowledgebase` `ingest_tool`).
 - `RESEARCH_REQUESTS.yaml`: Structured queries from Lead Architect plan step for parallel sub-agents.
 - `research_briefs/lit_<id>.md`, `research_briefs/rea_<id>.md`: Scoped markdown briefs with exact citations and formulas.
-- `DATA_PROFILE.md`: Target dataset schema, branches, event counts, and available software stack.
-- `METHODOLOGY_SPEC.md`: Citation-backed physics analysis design.
-- `DAG_PLAN.yaml`: Directed acyclic graph of analysis phases (`id`, `name`, `description`, `depends_on`, `deliverables`, `human_gate`, `status`).
+- `DATA_PROFILE.md`: Target dataset schema, branches, event counts, and available software stack (covers visible data and declared `blinded_view` paths only when blinding is active).
+- `METHODOLOGY_SPEC.md`: Citation-backed physics analysis design (and append-only `## Amendment <N>` sections from validated mid-run amendments; frozen against autonomous upstream changes once unblinding starts).
+- `DAG_PLAN.yaml`: Directed acyclic graph of analysis phases (`id`, `name`, `description`, `depends_on`, `deliverables`, `human_gate`, optional `requires_unblinded_data`, `status`). Any node with `requires_unblinded_data: true` must set `human_gate: true` and halts in every execution mode until approved.
 - `REGRESSION_TICKETS.md`: Structured cross-phase defect tracker (`## Ticket <TICKET_ID>` blocks with `status: open|resolved`, `source_node`, `target_node`, `severity` (informational), `invalidates_outputs: true|false` (defaults to `true` when omitted, triggering full invalidation), `summary`, `evidence`, `requested_fix`).
 - `DECISION_LOG.jsonl`: Append-only scientific decision & verification ledger.
 - `provenance.jsonl`: Append-only artifact lineage (`timestamp`, `node_id`, `git_commit`, `data_hashes`, `artifact_hashes`, `command`, `status`).

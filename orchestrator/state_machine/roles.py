@@ -127,8 +127,15 @@ class RoleRunner:
             "max_command_seconds",
             self.ctx.thresholds_config.guardrails.max_local_command_seconds,
         )
+        include_blinded = bool(ctx.metadata.get("unblinded", False))
         if role_name in DATA_ROLES:
-            ctx.metadata.setdefault("data_dirs", self.ctx.data_dirs())
+            ctx.metadata.setdefault(
+                "data_dirs", self.ctx.data_dirs(include_blinded=include_blinded)
+            )
+        ctx.metadata.setdefault(
+            "blinded_digests",
+            [] if include_blinded else self.ctx.blinded_digests(),
+        )
         adapter = self._adapter_for(role_name)
         adapter_name = self.ctx.override_adapter or adapter.config.adapter
         role_prompt = self._load_role_prompt(role_name)

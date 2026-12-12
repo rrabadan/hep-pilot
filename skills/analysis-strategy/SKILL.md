@@ -45,6 +45,7 @@ Inputs that are missing (data, simulation, an index entry), each with who must s
 - Where the briefs disagree with each other or with PDG, state the disagreement and which value you adopt.
 
 ## DAG
-- 5–7 nodes, each a unit a reviewer can accept or reject. Typical shape: inputs and selection → efficiency → multivariate → fit and limit/measurement → systematics → result; put human gates at the first and last node only.
+- 5–7 nodes, each a unit a reviewer can accept or reject. Typical shape: inputs and selection → efficiency → multivariate → expected sensitivity (pseudo-data/Asimov) → fit and limit/measurement → systematics → result; put human gates at the first and last node (and on the unblinding node).
+- **Blinding:** When `ANALYSIS_INPUT.yaml` declares any `blinded: true` dataset, include an expected-sensitivity or pseudo-data fit node upstream of unblinding, and mark only the first node that reads blinded data with `requires_unblinded_data: true` and `human_gate: true` (downstream nodes inherit unblinded access).
 - Each node's description states its **acceptance criterion**, tied to a decision above (for example "efficiency ratio with uncertainty, computed as in decision D3").
 - Deliverables are names relative to the node's own directory. A node never exists to wait for a human; if data is missing, that is an open item and the first node says what it needs.

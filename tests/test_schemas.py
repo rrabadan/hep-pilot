@@ -30,6 +30,7 @@ from orchestrator.schemas import (
     load_indexed_references,
     load_research_requests,
     mark_tickets_resolved,
+    parse_blinding_check,
     parse_regression_tickets,
     parse_review_verdict,
     save_analysis_input,
@@ -282,3 +283,111 @@ def test_load_research_requests_repairs_unquoted_colon_in_free_text(tmp_path) ->
     )
     req = load_research_requests(f)
     assert req.missing_sources[0].hint == "PDG Review [expert-prior: verify]"
+
+
+def test_p1a_blinding_schema_validation(tmp_path: Path) -> None:
+    # 1. requires_unblinded_data without own human_gate is rejected
+    with pytest.raises(ValueError, match="human_gate=True"):
+        DagPlan(
+            analysis_name="t",
+            goal="g",
+            nodes=[
+                DagNode(id="gate", name="G", description="G", human_gate=True),
+                DagNode(
+                    id="unblind",
+                    name="U",
+                    description="U",
+                    depends_on=["gate"],
+                    requires_unblinded_data=True,
+                ),
+            ],
+        )
+
+    # 2. blinded_view without blinded=True is rejected
+    with pytest.raises(ValueError, match="blinded=True"):
+        DatasetInput(path="/tmp/mc.root", blinded=False, blinded_view="/tmp/sb.root")
+
+    # 3. Blinded dataset sharing a directory with visible dataset or blinded_view is rejected
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    with pytest.raises(ValueError, match="separate directory"):
+        AnalysisInput(
+            goal="g",
+            datasets=[
+                DatasetInput(path=str(shared / "mc.root"), blinded=False),
+                DatasetInput(path=str(shared / "sig.root"), blinded=True),
+            ],
+        )
+    with pytest.raises(ValueError, match="separate directory"):
+        AnalysisInput(
+            goal="g",
+            datasets=[
+                DatasetInput(
+                    path=str(shared / "sig.root"),
+                    blinded=True,
+                    blinded_view=str(shared / "sb.root"),
+                )
+            ],
+        )
+    # Blinded file nested under a visible directory is also rejected
+    nested = shared / "sub"
+    nested.mkdir()
+    with pytest.raises(ValueError, match="separate directory"):
+        AnalysisInput(
+            goal="g",
+            datasets=[
+                DatasetInput(path=str(shared), blinded=False),
+                DatasetInput(path=str(nested / "sig.root"), blinded=True),
+            ],
+        )
+
+    # 4. Separate directories & placeholder "<blinded>" succeed; no blinded dataset unchanged
+    vis_dir = tmp_path / "vis"
+    blind_dir = tmp_path / "blind"
+    view_dir = tmp_path / "view"
+    for d in (vis_dir, blind_dir, view_dir):
+        d.mkdir()
+    ok = AnalysisInput(
+        goal="g",
+        datasets=[
+            DatasetInput(path=str(vis_dir / "mc.root"), blinded=False),
+            DatasetInput(
+                path=str(blind_dir / "sig.root"),
+                blinded=True,
+                blinded_view=str(view_dir / "sb.root"),
+            ),
+        ],
+    )
+    assert len(ok.datasets) == 2
+    plain = AnalysisInput(goal="g", datasets=[DatasetInput(path=str(vis_dir / "mc.root"))])
+    assert plain.datasets[0].blinded is False
+
+    # 4b. Derived unblinded state propagates to descendants without requiring extra human_gate
+    derived_dag = DagPlan(
+        analysis_name="d",
+        goal="g",
+        nodes=[
+            DagNode(id="sel", name="Sel", description="S"),
+            DagNode(
+                id="unblind",
+                name="Unblind",
+                description="U",
+                depends_on=["sel"],
+                human_gate=True,
+                requires_unblinded_data=True,
+            ),
+            DagNode(id="result", name="Result", description="R", depends_on=["unblind"]),
+        ],
+    )
+    assert derived_dag.is_unblinded_node("sel") is False
+    assert derived_dag.is_unblinded_node("unblind") is True
+    assert derived_dag.is_unblinded_node("result") is True
+
+    # 5. Verdict NEEDS_AMENDMENT / NEEDS AMENDMENT and Blinding check parsing
+    rev = tmp_path / "REVIEW_x.md"
+    rev.write_text("- **Verdict**: NEEDS AMENDMENT\n- **Blinding check**: PASS\n", encoding="utf-8")
+    assert parse_review_verdict(rev) == "needs_amendment"
+    assert parse_blinding_check(rev) == "pass"
+    rev.write_text("Verdict: NEEDS_AMENDMENT\nBlinding check: `VIOLATION`\n", encoding="utf-8")
+    assert parse_review_verdict(rev) == "needs_amendment"
+    assert parse_blinding_check(rev) == "violation"

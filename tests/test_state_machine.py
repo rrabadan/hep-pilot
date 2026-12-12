@@ -5,6 +5,8 @@ import pytest
 
 from orchestrator.harness_adapter import AgentResult
 from orchestrator.schemas import (
+    BLINDED_PATH_PLACEHOLDER,
+    AnalysisInput,
     DagNode,
     DagPlan,
     DatasetInput,
@@ -17,7 +19,9 @@ from orchestrator.schemas import (
     ThresholdsConfig,
     Tier1Config,
     append_regression_ticket,
+    load_analysis_input,
     load_dag_plan,
+    save_dag_plan,
 )
 from orchestrator.state_machine import OrchestratorEngine
 from orchestrator.state_machine.prepare import write_library_catalog
@@ -1440,3 +1444,1082 @@ def test_p0_handoffs_deliverable_dep_review_and_research_briefs(tmp_path: Path) 
     assert plan is not None and plan.is_complete()
     assert (ws / "phases" / "a" / "REVIEW_a.md") in seen_b_impl
     assert (ws / "research_briefs" / "lit_1.md") in seen_b_rev
+
+
+def test_p1a_blinding_redaction_access_and_resume(tmp_path: Path) -> None:
+    from click.testing import CliRunner
+
+    from orchestrator.cli import main as cli_main
+
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    vis_dir = tmp_path / "vis"
+    blind_dir = tmp_path / "blind"
+    view_dir = tmp_path / "view"
+    for d in (vis_dir, blind_dir, view_dir):
+        d.mkdir()
+    mc_file = vis_dir / "mc.root"
+    sig_file = blind_dir / "sig_data.root"
+    view_file = view_dir / "sideband.root"
+    for f in (mc_file, sig_file, view_file):
+        f.write_bytes(b"root")
+
+    manifest = AnalysisInput(
+        analysis_name="blind_test",
+        goal="Blinded test",
+        datasets=[
+            DatasetInput(path=str(mc_file), blinded=False),
+            DatasetInput(path=str(sig_file), blinded=True, blinded_view=str(view_file)),
+        ],
+    )
+    profiler_seen_paths: list[str] = []
+    profiler_data_dirs: list[Path] = []
+    blind_node_dirs: list[Path] = []
+    blind_node_prompt = ""
+    unblind_node_dirs: list[Path] = []
+    unblind_node_prompt = ""
+
+    def plan_h(role_prompt, ctx, skills, mcps):
+        if ctx.pass_name == "plan":
+            (ws / "RESEARCH_REQUESTS.yaml").write_text(
+                f"goal: {ctx.goal}\n"
+                "literature_queries: []\n"
+                "code_archaeology_queries: []\n"
+                "data_profile_request:\n"
+                f"  data_paths: ['{mc_file}', '{sig_file}']\n",
+                encoding="utf-8",
+            )
+            return AgentResult(success=True, summary="plan")
+        (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\nD1.\n", encoding="utf-8")
+        save_dag_plan(
+            DagPlan(
+                analysis_name="blind_test",
+                goal=ctx.goal,
+                nodes=[
+                    DagNode(id="sel", name="Sel", description="S", deliverables=["sel.json"]),
+                    DagNode(
+                        id="unblind",
+                        name="Unblind",
+                        description="U",
+                        depends_on=["sel"],
+                        deliverables=["fit.json"],
+                        human_gate=True,
+                        requires_unblinded_data=True,
+                    ),
+                    DagNode(
+                        id="result",
+                        name="Result",
+                        description="R",
+                        depends_on=["unblind"],
+                        deliverables=["res.json"],
+                    ),
+                ],
+            ),
+            ws / "DAG_PLAN.yaml",
+        )
+        return AgentResult(success=True, summary="synth")
+
+    def prof_h(role_prompt, ctx, skills, mcps):
+        profiler_seen_paths.extend(ctx.metadata.get("data_paths", []))
+        profiler_data_dirs.extend(ctx.metadata.get("data_dirs", []))
+        (ws / "DATA_PROFILE.md").write_text("# Profile\nVisible only\n", encoding="utf-8")
+        return AgentResult(success=True, summary="profiled")
+
+    downstream_unblinded_dirs: list[Path] = []
+    downstream_blinding_digests: list[str] = ["sentinel"]
+
+    def impl_h(role_prompt, ctx, skills, mcps):
+        nonlocal blind_node_prompt, unblind_node_prompt, downstream_blinding_digests
+        if ctx.node_id == "sel":
+            blind_node_dirs.extend(ctx.metadata.get("data_dirs", []))
+            blind_node_prompt = ctx.task_prompt
+        elif ctx.node_id == "unblind":
+            unblind_node_dirs.extend(ctx.metadata.get("data_dirs", []))
+            unblind_node_prompt = ctx.task_prompt
+        else:
+            downstream_unblinded_dirs.extend(ctx.metadata.get("data_dirs", []))
+            downstream_blinding_digests = list(ctx.metadata.get("blinded_digests", []))
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        fname = (
+            "sel.json"
+            if ctx.node_id == "sel"
+            else "fit.json"
+            if ctx.node_id == "unblind"
+            else "res.json"
+        )
+        (pdir / fname).write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(success=True, summary="ok", citations=["core §1"])
+
+    def rev_h(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        b_line = (
+            "- **Blinding check**: PASS\n" if ctx.node_id == "sel" else ""
+        )
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            f"# R\n{b_line}- **Verdict**: APPROVED\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="approved")
+
+    handlers = {
+        "lead_architect": plan_h,
+        "sub_data_profiler": prof_h,
+        "implementer": impl_h,
+        "adversarial_reviewer": rev_h,
+    }
+    thresh = ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True))
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=thresh,
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers=handlers,
+    )
+    engine.run(goal="g", analysis_input=manifest, planning_only=True)
+
+    # Redacted snapshot in workspace
+    snap = load_analysis_input(ws / "ANALYSIS_INPUT.yaml")
+    assert snap.datasets[1].path == BLINDED_PATH_PLACEHOLDER
+    assert snap.datasets[1].blinded_view == str(view_file)
+    assert str(sig_file) not in profiler_seen_paths
+    assert str(view_file) in profiler_seen_paths
+    assert blind_dir not in profiler_data_dirs and view_dir in profiler_data_dirs
+
+    # --resume via CLI without --input fails fast when workspace manifest is redacted
+    cli_res = CliRunner().invoke(
+        cli_main,
+        ["run", "--workspace", str(ws), "--adapter", "mock", "--resume"],
+    )
+    assert cli_res.exit_code != 0
+    assert "--input" in cli_res.output
+
+    # Resume with real input: stops at unblind gate first, then approve unblind
+    plan = engine.run(goal="g", analysis_input=manifest, resume=True)
+    assert plan is not None and not plan.is_complete()
+    assert blind_dir not in blind_node_dirs and view_dir in blind_node_dirs
+    assert str(sig_file) not in blind_node_prompt
+
+    # Provenance before unblinding omits blinded dataset path
+    prov_lines = [
+        json.loads(line)
+        for line in (ws / "provenance.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert all(str(sig_file) not in entry["data_hashes"] for entry in prov_lines)
+    assert all(str(mc_file) in entry["data_hashes"] for entry in prov_lines)
+
+    plan = engine.run(
+        goal="g",
+        analysis_input=manifest,
+        resume=True,
+        approved_gates={"unblind"},
+    )
+    assert plan is not None and plan.is_complete()
+    assert blind_dir in unblind_node_dirs
+    assert str(sig_file) in unblind_node_prompt
+    # Downstream node inherits unblinded state without needing its own human_gate
+    assert blind_dir in downstream_unblinded_dirs
+    assert downstream_blinding_digests == []
+    last_prov = json.loads(
+        (ws / "provenance.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert str(sig_file) in last_prov["data_hashes"]
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected_status", "expected_verdict_log"),
+    [
+        ("hep_run_violation", NodeStatus.HALTED_HUMAN_GATE, "blinding_violation"),
+        ("reviewer_violation", NodeStatus.HALTED_HUMAN_GATE, "blinding_violation"),
+        ("reviewer_missing", NodeStatus.APPROVED, "approved"),
+        ("reviewer_pass", NodeStatus.APPROVED, "approved"),
+    ],
+)
+def test_p1a_blinding_guards(
+    tmp_path: Path,
+    trigger: str,
+    expected_status: NodeStatus,
+    expected_verdict_log: str,
+) -> None:
+    import os
+
+    from click.testing import CliRunner
+
+    from orchestrator.harness_adapter import WorkspaceContext
+    from orchestrator.harness_adapter.base import build_hep_env
+    from orchestrator.hep_run import run_main
+
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    blind_dir = tmp_path / "blind"
+    blind_dir.mkdir()
+    sig_file = blind_dir / "sig.root"
+    sig_file.write_bytes(b"secret")
+
+    # 1. HEP_BLINDED_DIGESTS carries no plaintext path, yet hep-run refuses relative & abs paths
+    ws_test = tmp_path / "guard_ws"
+    (ws_test / "phases" / "a").mkdir(parents=True)
+    digest_ctx = WorkspaceContext(
+        goal="g",
+        workspace_dir=ws_test,
+        repo_root=repo_root,
+        role_name="implementer",
+        node_id="a",
+        metadata={"blinded_digests": []},
+    )
+    from orchestrator.state_machine.context import RunContext
+
+    rc = RunContext(
+        repo_root=repo_root,
+        workspace_dir=ws_test,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=McpServersConfig(),
+    )
+    rc.register_data_target(str(sig_file), blinded=True)
+    digests = rc.blinded_digests()
+    digest_ctx.metadata["blinded_digests"] = digests
+    hep_env = build_hep_env(digest_ctx, {})
+    assert digests
+    assert str(sig_file) not in hep_env["HEP_BLINDED_DIGESTS"]
+    assert "sig.root" not in hep_env["HEP_BLINDED_DIGESTS"]
+
+    rel_sig = os.path.relpath(sig_file, start=ws_test / "phases" / "a")
+    res = CliRunner().invoke(run_main, ["cat", rel_sig], env=hep_env)
+    assert res.exit_code == 2
+    cmd_rec = json.loads(
+        (ws_test / "phases" / "a" / "commands.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert cmd_rec["blinding_violation"] is True
+
+    # 2. Orchestrator routing on Tier-1 log violation vs Tier-2 blinding check
+    ws.mkdir(parents=True)
+    save_dag_plan(
+        DagPlan(
+            analysis_name="t",
+            goal="g",
+            nodes=[DagNode(id="a", name="A", description="A", deliverables=["out.json"])],
+        ),
+        ws / "DAG_PLAN.yaml",
+    )
+    (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+    manifest = AnalysisInput(
+        goal="g", datasets=[DatasetInput(path=str(sig_file), blinded=True)]
+    )
+
+    rev_calls = 0
+
+    def impl_h(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / "a"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "out.json").write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        if trigger == "hep_run_violation":
+            CliRunner().invoke(
+                run_main,
+                ["cat", str(sig_file)],
+                env=build_hep_env(ctx, {}),
+            )
+        return AgentResult(
+            success=True,
+            summary="done",
+            citations=["core §1"],
+            metadata={"tier1_confidence_override": 1.0},
+        )
+
+    def rev_h(role_prompt, ctx, skills, mcps):
+        nonlocal rev_calls
+        rev_calls += 1
+        pdir = ws / "phases" / "a"
+        if trigger == "reviewer_violation":
+            text = "# R\n- **Blinding check**: VIOLATION\n- **Verdict**: REJECTED\n"
+        elif trigger == "reviewer_missing" and rev_calls == 1:
+            text = "# R\n- **Verdict**: APPROVED\n"
+        else:
+            text = "# R\n- **Blinding check**: PASS\n- **Verdict**: APPROVED\n"
+        (pdir / "REVIEW_a.md").write_text(text, encoding="utf-8")
+        return AgentResult(success=True, summary="rev")
+
+    plan = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=False)),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={"implementer": impl_h, "adversarial_reviewer": rev_h},
+    ).run(goal="g", analysis_input=manifest, resume=True)
+
+    assert plan is not None
+    assert plan.get_node("a").status == expected_status
+    if expected_status == NodeStatus.HALTED_HUMAN_GATE:
+        assert not (ws / "provenance.jsonl").exists()
+        assert rev_calls == (0 if trigger == "hep_run_violation" else 1)
+    else:
+        assert (ws / "provenance.jsonl").is_file()
+        assert plan.get_node("a").retries == (1 if trigger == "reviewer_missing" else 0)
+    log_entries = [
+        json.loads(ln)
+        for ln in (ws / "DECISION_LOG.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert log_entries[-1]["tier2_verdict"] == expected_verdict_log
+
+
+def test_p1a_unblinding_gate_autonomous_summary_and_invalidation(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    blind_dir = tmp_path / "blind"
+    blind_dir.mkdir()
+    sig_file = blind_dir / "sig.root"
+    sig_file.write_bytes(b"s")
+
+    ws.mkdir(parents=True)
+    save_dag_plan(
+        DagPlan(
+            analysis_name="t",
+            goal="g",
+            nodes=[
+                DagNode(id="sel", name="Selection", description="S", deliverables=["sel.json"]),
+                DagNode(
+                    id="sensitivity",
+                    name="Expected Sensitivity",
+                    description="Asimov",
+                    depends_on=["sel"],
+                    deliverables=["expected_limit.json"],
+                ),
+                DagNode(
+                    id="unblind",
+                    name="Unblind Fit",
+                    description="Fit",
+                    depends_on=["sensitivity"],
+                    deliverables=["result.json"],
+                    human_gate=True,
+                    requires_unblinded_data=True,
+                ),
+            ],
+        ),
+        ws / "DAG_PLAN.yaml",
+    )
+    (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+    append_regression_ticket(
+        RegressionTicket(
+            ticket_id="TKT-NOTE-001",
+            status="open",
+            source_node="sensitivity",
+            target_node="sel",
+            severity="low",
+            invalidates_outputs=False,
+            summary="Note docstring typo",
+            requested_fix="Add comment",
+        ),
+        ws / "REGRESSION_TICKETS.md",
+    )
+    # Pre-approve sel and sensitivity so DAG immediately reaches unblind
+    plan_obj = load_dag_plan(ws / "DAG_PLAN.yaml")
+    for nid, deliv in [("sel", "sel.json"), ("sensitivity", "expected_limit.json")]:
+        pdir = ws / "phases" / nid
+        pdir.mkdir(parents=True)
+        (pdir / deliv).write_text("{}", encoding="utf-8")
+        (pdir / f"REVIEW_{nid}.md").write_text(
+            "- **Blinding check**: PASS\n- **Verdict**: APPROVED\n", encoding="utf-8"
+        )
+        plan_obj.get_node(nid).status = NodeStatus.APPROVED
+    save_dag_plan(plan_obj, ws / "DAG_PLAN.yaml")
+
+    manifest = AnalysisInput(goal="g", datasets=[DatasetInput(path=str(sig_file), blinded=True)])
+    progress_lines: list[str] = []
+
+    def impl_h(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        for rel in (
+            ["sel.json"]
+            if ctx.node_id == "sel"
+            else ["expected_limit.json"]
+            if ctx.node_id == "sensitivity"
+            else ["result.json"]
+        ):
+            (pdir / rel).write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(success=True, summary="ok", citations=["core §1"])
+
+    rev_unblind_calls = 0
+
+    def rev_h(role_prompt, ctx, skills, mcps):
+        nonlocal rev_unblind_calls
+        pdir = ws / "phases" / ctx.node_id
+        if ctx.node_id == "unblind":
+            rev_unblind_calls += 1
+            if rev_unblind_calls == 1:
+                append_regression_ticket(
+                    RegressionTicket(
+                        ticket_id="TKT-INV-002",
+                        status="open",
+                        source_node="unblind",
+                        target_node="sensitivity",
+                        severity="high",
+                        invalidates_outputs=True,
+                        summary="Fix sensitivity norm",
+                        requested_fix="Recompute",
+                    ),
+                    ws / "REGRESSION_TICKETS.md",
+                )
+                (pdir / "REVIEW_unblind.md").write_text(
+                    "- **Verdict**: REGRESSED\n", encoding="utf-8"
+                )
+                return AgentResult(success=True, summary="regressed")
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            "- **Blinding check**: PASS\n- **Verdict**: APPROVED\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="approved")
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={"implementer": impl_h, "adversarial_reviewer": rev_h},
+        progress_callback=progress_lines.append,
+    )
+    # 1. Halts in autonomous mode with rich summary
+    plan = engine.run(goal="g", analysis_input=manifest, resume=True)
+    assert plan is not None and plan.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
+    halt_msg = next(ln for ln in progress_lines if "halted at unblinding human_gate" in ln)
+    for token in (
+        "phases/sel/REVIEW_sel.md",
+        "phases/sensitivity/REVIEW_sensitivity.md",
+        "TKT-NOTE-001",
+        "phases/sensitivity/expected_limit.json",
+        "hep-pilot run --resume --approve-gate unblind --input <ANALYSIS_INPUT.yaml>",
+    ):
+        assert token in halt_msg
+
+    # 2. Approve unblind; post-unblinding freeze halts when unblind requests upstream change;
+    #    approving post-review routes full invalidation and unblind must re-halt for fresh approval
+    plan = engine.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
+    assert plan is not None and plan.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
+    # Simulate approving the post-review upstream invalidation: sensitivity re-runs, then unblind
+    # must halt AGAIN because invalidation discarded it from approved_gates
+    plan = engine.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
+    assert plan is not None
+    assert plan.get_node("sensitivity").status == NodeStatus.APPROVED
+    assert plan.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
+
+    plan = engine.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
+    assert plan is not None and plan.is_complete()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "happy_path",
+        "rollback_not_appended",
+        "rollback_bad_yaml",
+        "rollback_approved_changed",
+        "rollback_gate_flipped",
+        "rollback_unblind_flipped",
+        "max_amendments_exceeded",
+        "with_invalidating_ticket",
+        "rollback_with_invalidating_ticket",
+        "gated_halt_and_approve",
+    ],
+)
+def test_p1a_spec_amendments_and_rollbacks(tmp_path: Path, case: str) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True)
+    initial_spec = "# Spec\nInitial assumptions.\n"
+    if case == "max_amendments_exceeded":
+        initial_spec += "\n## Amendment 1 (x)\n\n## Amendment 2 (x)\n\n## Amendment 3 (x)\n"
+    (ws / "METHODOLOGY_SPEC.md").write_text(initial_spec, encoding="utf-8")
+
+    save_dag_plan(
+        DagPlan(
+            analysis_name="amend_test",
+            goal="g",
+            nodes=[
+                DagNode(id="a", name="A", description="A", deliverables=["a.json"]),
+                DagNode(
+                    id="b",
+                    name="B",
+                    description="B",
+                    depends_on=["a"],
+                    deliverables=["b.json"],
+                ),
+            ],
+        ),
+        ws / "DAG_PLAN.yaml",
+    )
+
+    seen_specs_for_b: list[str] = []
+    amend_calls = 0
+    rev_b_calls = 0
+
+    def arch_h(role_prompt, ctx, skills, mcps):
+        nonlocal amend_calls
+        amend_calls += 1
+        assert ctx.pass_name == "amend"
+        dag = load_dag_plan(ws / "DAG_PLAN.yaml")
+        if case in ("rollback_not_appended", "rollback_with_invalidating_ticket"):
+            return AgentResult(success=True, summary="no change")
+        (ws / "METHODOLOGY_SPEC.md").write_text(
+            initial_spec + "\n## Amendment 1 (b) — Deduplication\nRemove duplicates.\n",
+            encoding="utf-8",
+        )
+        if case == "rollback_bad_yaml":
+            (ws / "DAG_PLAN.yaml").write_text(":::bad yaml:::\n", encoding="utf-8")
+            return AgentResult(success=True, summary="bad yaml")
+        if case == "rollback_approved_changed":
+            dag.get_node("a").deliverables = ["changed.json"]
+            save_dag_plan(dag, ws / "DAG_PLAN.yaml")
+            return AgentResult(success=True, summary="changed a")
+        if case == "rollback_gate_flipped":
+            dag.get_node("b").human_gate = True
+            save_dag_plan(dag, ws / "DAG_PLAN.yaml")
+            return AgentResult(success=True, summary="flipped gate")
+        if case == "rollback_unblind_flipped":
+            dag.get_node("b").requires_unblinded_data = True
+            dag.get_node("b").human_gate = True
+            save_dag_plan(dag, ws / "DAG_PLAN.yaml")
+            return AgentResult(success=True, summary="flipped unblind")
+        if case in ("happy_path", "gated_halt_and_approve"):
+            # Orchestrator must ignore architect status edits on existing nodes
+            dag.get_node("a").status = NodeStatus.FAILED
+            dag.nodes.append(
+                DagNode(
+                    id="dedup",
+                    name="Dedup",
+                    description="D",
+                    depends_on=["b"],
+                    deliverables=["dedup.json"],
+                    status=NodeStatus.APPROVED,  # orchestrator must force PENDING
+                )
+            )
+            save_dag_plan(dag, ws / "DAG_PLAN.yaml")
+        return AgentResult(success=True, summary="amended", citations=["DATA_PROFILE"])
+
+    def impl_h(role_prompt, ctx, skills, mcps):
+        if ctx.node_id == "b":
+            spec_input = [f for f in ctx.relevant_files if f.name == "METHODOLOGY_SPEC.md"][0]
+            seen_specs_for_b.append(spec_input.read_text(encoding="utf-8"))
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / f"{ctx.node_id}.json").write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(success=True, summary="ok", citations=["core §1"])
+
+    def rev_h(role_prompt, ctx, skills, mcps):
+        nonlocal rev_b_calls
+        pdir = ws / "phases" / ctx.node_id
+        if ctx.node_id == "b":
+            rev_b_calls += 1
+            if rev_b_calls == 1:
+                if case in ("with_invalidating_ticket", "rollback_with_invalidating_ticket"):
+                    append_regression_ticket(
+                        RegressionTicket(
+                            ticket_id="TKT-DEDUP-001",
+                            status="open",
+                            source_node="b",
+                            target_node="a",
+                            severity="high",
+                            invalidates_outputs=True,
+                            summary="Selection keeps duplicates",
+                            requested_fix="Deduplicate in a",
+                        ),
+                        ws / "REGRESSION_TICKETS.md",
+                    )
+                (pdir / "REVIEW_b.md").write_text(
+                    "# R\n\n- **Verdict**: NEEDS_AMENDMENT\n", encoding="utf-8"
+                )
+                return AgentResult(success=True, summary="needs amendment", citations=["ref §2"])
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            "# R\n\n- **Verdict**: APPROVED\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="approved")
+
+    mode = "gated" if case == "gated_halt_and_approve" else "autonomous"
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(
+            tier1=Tier1Config(require_tier2_review=True),
+            guardrails=GuardrailsConfig(max_retries_per_node=1, max_spec_amendments=3),
+        ),
+        mcp_config=McpServersConfig(),
+        mode=mode,
+        override_adapter="mock",
+        mock_handlers={
+            "lead_architect": arch_h,
+            "implementer": impl_h,
+            "adversarial_reviewer": rev_h,
+        },
+    )
+
+    if case == "max_amendments_exceeded":
+        with pytest.raises(RuntimeError, match="max_spec_amendments"):
+            engine.run(goal="g", resume=True)
+        assert load_dag_plan(ws / "DAG_PLAN.yaml").get_node("b").status == NodeStatus.FAILED
+        return
+
+    plan = engine.run(goal="g", resume=True)
+    assert plan is not None
+
+    if case == "gated_halt_and_approve":
+        assert plan.get_node("b").status == NodeStatus.HALTED_HUMAN_GATE
+        assert amend_calls == 0
+        assert (ws / "phases" / "b" / "REVIEW_b.md").is_file()
+        plan = engine.run(goal="g", resume=True, approved_gates={"b"})
+        assert plan is not None and plan.is_complete()
+        assert amend_calls == 1
+        assert rev_b_calls == 2  # initial review + re-run review (not re-reviewed before amend)
+        return
+
+    assert plan.is_complete()
+    if case == "rollback_with_invalidating_ticket":
+        assert (ws / "METHODOLOGY_SPEC.md").read_text(encoding="utf-8") == initial_spec
+        assert plan.get_node("a").regression_count == 1
+        assert list((ws / ".invalidated").glob("*_TKT-DEDUP-001"))
+        assert plan.get_node("b").retries == 0
+    elif case.startswith("rollback_"):
+        assert (ws / "METHODOLOGY_SPEC.md").read_text(encoding="utf-8") == initial_spec
+        assert plan.get_node("b").retries == 1
+    else:
+        assert "## Amendment 1 (b)" in seen_specs_for_b[-1]
+        assert list((ws / ".invalidated").glob("*_amendment_b"))
+        assert plan.get_node("b").retries == 0
+        if case == "happy_path":
+            assert "dedup" in [n.id for n in plan.nodes]
+            assert plan.get_node("a").status == NodeStatus.APPROVED
+        if case == "with_invalidating_ticket":
+            assert plan.get_node("a").regression_count == 1
+            assert list((ws / ".invalidated").glob("*_TKT-DEDUP-001"))
+
+
+@pytest.mark.parametrize(
+    "trigger_kind",
+    ["upstream_ticket", "needs_amendment", "unblinded_ticket", "downstream_unblinded_ticket"],
+)
+def test_p1a_post_unblinding_freeze_and_approve_resume(tmp_path: Path, trigger_kind: str) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ws = tmp_path / "ws"
+    blind_dir = tmp_path / "blind"
+    blind_dir.mkdir()
+    sig_file = blind_dir / "sig.root"
+    sig_file.write_bytes(b"s")
+    manifest = AnalysisInput(goal="g", datasets=[DatasetInput(path=str(sig_file), blinded=True)])
+
+    ws.mkdir(parents=True)
+    initial_spec = "# Spec\nInitial.\n"
+    (ws / "METHODOLOGY_SPEC.md").write_text(initial_spec, encoding="utf-8")
+    save_dag_plan(
+        DagPlan(
+            analysis_name="freeze_test",
+            goal="g",
+            nodes=[
+                DagNode(id="sel", name="Sel", description="S", deliverables=["sel.json"]),
+                DagNode(
+                    id="unblind",
+                    name="Unblind",
+                    description="U",
+                    depends_on=["sel"],
+                    deliverables=["fit.json"],
+                    human_gate=True,
+                    requires_unblinded_data=True,
+                ),
+                DagNode(
+                    id="result",
+                    name="Result",
+                    description="R",
+                    depends_on=["unblind"],
+                    deliverables=["res.json"],
+                ),
+            ],
+        ),
+        ws / "DAG_PLAN.yaml",
+    )
+    sel_dir = ws / "phases" / "sel"
+    sel_dir.mkdir(parents=True)
+    (sel_dir / "sel.json").write_text("{}", encoding="utf-8")
+    (sel_dir / "REVIEW_sel.md").write_text(
+        "- **Blinding check**: PASS\n- **Verdict**: APPROVED\n", encoding="utf-8"
+    )
+    p = load_dag_plan(ws / "DAG_PLAN.yaml")
+    p.get_node("sel").status = NodeStatus.APPROVED
+    save_dag_plan(p, ws / "DAG_PLAN.yaml")
+
+    rev_unblind_calls = 0
+    rev_result_calls = 0
+
+    def arch_h(role_prompt, ctx, skills, mcps):
+        (ws / "METHODOLOGY_SPEC.md").write_text(
+            initial_spec + "\n## Amendment 1 (unblind) — Extra bkg\nAdd bkg.\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="amended")
+
+    def impl_h(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        fname = (
+            "sel.json"
+            if ctx.node_id == "sel"
+            else "fit.json"
+            if ctx.node_id == "unblind"
+            else "res.json"
+        )
+        (pdir / fname).write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(success=True, summary="ok", citations=["core §1"])
+
+    def rev_h(role_prompt, ctx, skills, mcps):
+        nonlocal rev_unblind_calls, rev_result_calls
+        pdir = ws / "phases" / ctx.node_id
+        if ctx.node_id == "result" and trigger_kind == "downstream_unblinded_ticket":
+            rev_result_calls += 1
+            if rev_result_calls == 1:
+                append_regression_ticket(
+                    RegressionTicket(
+                        ticket_id="TKT-RES-1",
+                        status="open",
+                        source_node="result",
+                        target_node="result",
+                        severity="high",
+                        invalidates_outputs=True,
+                        summary="Plot label bug in result",
+                        requested_fix="Regenerate result",
+                    ),
+                    ws / "REGRESSION_TICKETS.md",
+                )
+                (pdir / "REVIEW_result.md").write_text(
+                    "# R\n- **Verdict**: REGRESSED\n", encoding="utf-8"
+                )
+                return AgentResult(success=True, summary="regressed")
+        if ctx.node_id == "unblind" and trigger_kind != "downstream_unblinded_ticket":
+            rev_unblind_calls += 1
+            if rev_unblind_calls == 1:
+                if trigger_kind == "needs_amendment":
+                    (pdir / "REVIEW_unblind.md").write_text(
+                        "# R\n- **Verdict**: NEEDS_AMENDMENT\n", encoding="utf-8"
+                    )
+                    return AgentResult(success=True, summary="amend")
+                target = "sel" if trigger_kind == "upstream_ticket" else "unblind"
+                append_regression_ticket(
+                    RegressionTicket(
+                        ticket_id="TKT-FRZ-1",
+                        status="open",
+                        source_node="unblind",
+                        target_node=target,
+                        severity="high",
+                        invalidates_outputs=True,
+                        summary="Bug found",
+                        requested_fix="Fix it",
+                    ),
+                    ws / "REGRESSION_TICKETS.md",
+                )
+                (pdir / "REVIEW_unblind.md").write_text(
+                    "# R\n- **Verdict**: REGRESSED\n", encoding="utf-8"
+                )
+                return AgentResult(success=True, summary="regressed")
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            "- **Blinding check**: PASS\n- **Verdict**: APPROVED\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="approved")
+
+    engine = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={
+            "lead_architect": arch_h,
+            "implementer": impl_h,
+            "adversarial_reviewer": rev_h,
+        },
+    )
+
+    plan = engine.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
+    assert plan is not None
+    if trigger_kind == "downstream_unblinded_ticket":
+        # Ticket targeting downstream unblinded node routes immediately without freezing
+        assert plan.is_complete()
+        assert plan.get_node("result").regression_count == 1
+        assert rev_result_calls == 2
+        return
+    if trigger_kind == "unblinded_ticket":
+        # Self-target on unblinded node is NOT frozen; TKT-FRZ-1 routed immediately
+        u = plan.get_node("unblind")
+        assert u.regression_count == 1
+        assert u.last_error and "Fix required by TKT-FRZ-1" in u.last_error
+        assert not (ws / "phases" / "unblind" / "REVIEW_unblind.md").exists()
+        plan = engine.run(
+            goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"}
+        )
+        assert plan is not None and plan.is_complete()
+        assert rev_unblind_calls == 2
+        return
+
+    # Post-unblinding freeze halted unblind with review & tickets preserved
+    assert plan.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
+    assert (ws / "phases" / "unblind" / "REVIEW_unblind.md").is_file()
+    log_entries = [
+        json.loads(ln)
+        for ln in (ws / "DECISION_LOG.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert log_entries[-1]["tier2_verdict"] == "post_unblinding_change_requested"
+
+    # Resume with --approve-gate applies routing without re-running unblind before routing
+    plan = engine.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
+    assert plan is not None
+    if trigger_kind == "needs_amendment":
+        assert plan.is_complete()
+        spec_text = (ws / "METHODOLOGY_SPEC.md").read_text(encoding="utf-8")
+        assert "## Amendment 1 (unblind)" in spec_text
+        assert rev_unblind_calls == 2
+    else:
+        # Upstream invalidation reset sel & unblind, sel ran, unblind halted for fresh approval
+        assert plan.get_node("sel").status == NodeStatus.APPROVED
+        assert plan.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
+        plan = engine.run(
+            goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"}
+        )
+        assert plan is not None and plan.is_complete()
+
+
+def test_p1a_retry_at_gate_and_scoped_post_review_tickets(tmp_path: Path) -> None:
+    """Fix 1 (retry + halt uses DECISION_LOG, not stale REVIEW) and Fix 2 (scoped ticket ids)."""
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. Fix 1: Gated node rejected on attempt 1 (REVIEW_g.md kept), halted before attempt 2
+    ws1 = tmp_path / "ws1"
+    ws1.mkdir(parents=True)
+    (ws1 / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+    save_dag_plan(
+        DagPlan(
+            analysis_name="retry_gate",
+            goal="g",
+            nodes=[
+                DagNode(
+                    id="g",
+                    name="Gate",
+                    description="G",
+                    deliverables=["g.json"],
+                    human_gate=True,
+                )
+            ],
+        ),
+        ws1 / "DAG_PLAN.yaml",
+    )
+    impl_calls = 0
+
+    def impl1(role_prompt, ctx, skills, mcps):
+        nonlocal impl_calls
+        impl_calls += 1
+        pdir = ws1 / "phases" / "g"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "g.json").write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(success=True, summary=f"impl {impl_calls}", citations=["c"])
+
+    def rev1(role_prompt, ctx, skills, mcps):
+        pdir = ws1 / "phases" / "g"
+        verdict = "REJECTED" if impl_calls == 1 else "APPROVED"
+        (pdir / "REVIEW_g.md").write_text(f"# R\n- **Verdict**: {verdict}\n", encoding="utf-8")
+        return AgentResult(success=True, summary=verdict)
+
+    eng1 = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws1,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(
+            tier1=Tier1Config(require_tier2_review=True),
+            guardrails=GuardrailsConfig(max_retries_per_node=2),
+        ),
+        mcp_config=McpServersConfig(),
+        mode="gated",
+        override_adapter="mock",
+        mock_handlers={"implementer": impl1, "adversarial_reviewer": rev1},
+    )
+    # Run 1: approve gate initially; attempt 1 is rejected -> retries=1, REVIEW_g.md on disk
+    plan1 = eng1.run(goal="g", resume=True, approved_gates={"g"})
+    assert plan1 is not None and plan1.is_complete()
+    assert impl_calls == 2
+
+    # Simulate halt before attempt 2 (e.g. a new process resuming without --approve-gate)
+    ws1b = tmp_path / "ws1b"
+    ws1b.mkdir(parents=True)
+    (ws1b / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+    pdir1b = ws1b / "phases" / "g"
+    pdir1b.mkdir(parents=True)
+    (pdir1b / "REVIEW_g.md").write_text("# R\n- **Verdict**: REJECTED\n", encoding="utf-8")
+    save_dag_plan(
+        DagPlan(
+            analysis_name="retry_gate2",
+            goal="g",
+            nodes=[
+                DagNode(
+                    id="g",
+                    name="Gate",
+                    description="G",
+                    deliverables=["g.json"],
+                    human_gate=True,
+                    retries=1,
+                    last_error="rejected once",
+                )
+            ],
+        ),
+        ws1b / "DAG_PLAN.yaml",
+    )
+    impl1b_calls = 0
+
+    def impl1b(role_prompt, ctx, skills, mcps):
+        nonlocal impl1b_calls
+        impl1b_calls += 1
+        (pdir1b / "g.json").write_text("{}", encoding="utf-8")
+        (pdir1b / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(success=True, summary="fixed", citations=["c"])
+
+    def rev1b(role_prompt, ctx, skills, mcps):
+        (pdir1b / "REVIEW_g.md").write_text("# R\n- **Verdict**: APPROVED\n", encoding="utf-8")
+        return AgentResult(success=True, summary="approved")
+
+    eng1b = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws1b,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(
+            tier1=Tier1Config(require_tier2_review=True),
+            guardrails=GuardrailsConfig(max_retries_per_node=2),
+        ),
+        mcp_config=McpServersConfig(),
+        mode="gated",
+        override_adapter="mock",
+        mock_handlers={"implementer": impl1b, "adversarial_reviewer": rev1b},
+    )
+    # Halt at gate with stale REVIEW_g.md (Verdict: REJECTED) still on disk
+    halted = eng1b.run(goal="g", resume=True)
+    assert halted is not None and halted.get_node("g").status == NodeStatus.HALTED_HUMAN_GATE
+    assert impl1b_calls == 0
+    # Approving must run attempt 2, NOT re-apply stale REJECTED
+    resumed = eng1b.run(goal="g", resume=True, approved_gates={"g"})
+    assert resumed is not None and resumed.is_complete()
+    assert impl1b_calls == 1
+    assert resumed.get_node("g").retries == 1
+
+    # 2. Fix 2: Approval routes only the new ticket(s) from the halt entry, not older open ones
+    ws2 = tmp_path / "ws2"
+    blind_dir = tmp_path / "blind"
+    blind_dir.mkdir()
+    sig_file = blind_dir / "sig.root"
+    sig_file.write_bytes(b"s")
+    manifest = AnalysisInput(goal="g", datasets=[DatasetInput(path=str(sig_file), blinded=True)])
+    ws2.mkdir(parents=True)
+    (ws2 / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+    save_dag_plan(
+        DagPlan(
+            analysis_name="scoped_tkt",
+            goal="g",
+            nodes=[
+                DagNode(id="sel", name="Sel", description="S", deliverables=["sel.json"]),
+                DagNode(
+                    id="unblind",
+                    name="Unblind",
+                    description="U",
+                    depends_on=["sel"],
+                    deliverables=["fit.json"],
+                    human_gate=True,
+                    requires_unblinded_data=True,
+                ),
+            ],
+        ),
+        ws2 / "DAG_PLAN.yaml",
+    )
+    sel_dir = ws2 / "phases" / "sel"
+    sel_dir.mkdir(parents=True)
+    (sel_dir / "sel.json").write_text("{}", encoding="utf-8")
+    (sel_dir / "REVIEW_sel.md").write_text(
+        "- **Blinding check**: PASS\n- **Verdict**: APPROVED\n", encoding="utf-8"
+    )
+    p2 = load_dag_plan(ws2 / "DAG_PLAN.yaml")
+    p2.get_node("sel").status = NodeStatus.APPROVED
+    save_dag_plan(p2, ws2 / "DAG_PLAN.yaml")
+    # Pre-existing open self-ticket from an earlier run (same source_node == "unblind")
+    append_regression_ticket(
+        RegressionTicket(
+            ticket_id="TKT-OLD-SELF",
+            status="open",
+            source_node="unblind",
+            target_node="unblind",
+            severity="low",
+            invalidates_outputs=False,
+            summary="Old self note",
+            requested_fix="Minor doc",
+        ),
+        ws2 / "REGRESSION_TICKETS.md",
+    )
+    rev_u = 0
+
+    def impl2(role_prompt, ctx, skills, mcps):
+        pdir = ws2 / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        fname = "sel.json" if ctx.node_id == "sel" else "fit.json"
+        (pdir / fname).write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(success=True, summary="ok", citations=["c"])
+
+    def rev2(role_prompt, ctx, skills, mcps):
+        nonlocal rev_u
+        pdir = ws2 / "phases" / ctx.node_id
+        if ctx.node_id == "unblind":
+            rev_u += 1
+            if rev_u == 1:
+                append_regression_ticket(
+                    RegressionTicket(
+                        ticket_id="TKT-NEW-UP",
+                        status="open",
+                        source_node="unblind",
+                        target_node="sel",
+                        severity="high",
+                        invalidates_outputs=True,
+                        summary="New bug",
+                        requested_fix="Fix sel",
+                    ),
+                    ws2 / "REGRESSION_TICKETS.md",
+                )
+                (pdir / "REVIEW_unblind.md").write_text(
+                    "- **Verdict**: REGRESSED\n", encoding="utf-8"
+                )
+                return AgentResult(success=True, summary="regressed")
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            "- **Blinding check**: PASS\n- **Verdict**: APPROVED\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="approved")
+
+    eng2 = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws2,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        mcp_config=McpServersConfig(),
+        mode="autonomous",
+        override_adapter="mock",
+        mock_handlers={"implementer": impl2, "adversarial_reviewer": rev2},
+    )
+    plan2 = eng2.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
+    assert plan2 is not None and plan2.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
+    # Approve freeze: must route TKT-NEW-UP (sel) only, NOT re-route TKT-OLD-SELF (unblind)
+    plan2 = eng2.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
+    assert plan2 is not None
+    assert plan2.get_node("sel").status == NodeStatus.APPROVED
+    assert plan2.get_node("sel").regression_count == 1
+    assert plan2.get_node("unblind").regression_count == 0
+    assert not list((ws2 / ".invalidated").glob("*_TKT-OLD-SELF"))

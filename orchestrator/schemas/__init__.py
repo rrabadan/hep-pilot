@@ -12,6 +12,7 @@ from orchestrator.schemas.artifacts import (
     append_regression_ticket,
     format_regression_tickets,
     mark_tickets_resolved,
+    parse_blinding_check,
     parse_downstream_impact,
     parse_regression_tickets,
     parse_review_verdict,
@@ -41,6 +42,7 @@ from orchestrator.schemas.dag import (
     save_dag_plan,
 )
 from orchestrator.schemas.planning import (
+    BLINDED_PATH_PLACEHOLDER,
     AnalysisInput,
     CodeArchaeologyQuery,
     DataProfileRequest,
@@ -62,12 +64,14 @@ from orchestrator.schemas.planning import (
     load_analysis_input,
     load_indexed_references,
     load_research_requests,
+    redact_analysis_input,
     save_analysis_input,
     save_indexed_references,
     save_research_requests,
 )
 
 __all__ = [
+    "BLINDED_PATH_PLACEHOLDER",
     "_FIELD_RE",
     "_TICKET_HEADER_RE",
     "AnalysisInput",
@@ -115,9 +119,11 @@ __all__ = [
     "load_research_requests",
     "load_thresholds_config",
     "mark_tickets_resolved",
+    "parse_blinding_check",
     "parse_downstream_impact",
     "parse_regression_tickets",
     "parse_review_verdict",
+    "redact_analysis_input",
     "save_analysis_input",
     "save_dag_plan",
     "save_indexed_references",

@@ -49,18 +49,19 @@ def _parse_iso_epoch(raw: object) -> float | None:
 
 def _inspect_commands_log(
     phase_dir: Path, *, attempt_started_at: float | None = None
-) -> tuple[bool, bool]:
-    """Inspect `commands.jsonl`: return `(has_passing_run, latest_run_failed)` for this attempt."""
+) -> tuple[bool, bool, bool]:
+    """Inspect `commands.jsonl`: `(has_passing_run, latest_run_failed, has_blinding_violation)`."""
     log_path = phase_dir / "commands.jsonl"
     if not log_path.is_file():
-        return False, False
+        return False, False, False
     has_passing_run = False
     latest_run_failed = False
+    has_blinding_violation = False
     cutoff = math.floor(attempt_started_at) if attempt_started_at is not None else None
     try:
         lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return False, False
+        return False, False, False
     for line in lines:
         stripped = line.strip()
         if not stripped:
@@ -77,13 +78,15 @@ def _inspect_commands_log(
             ts = _parse_iso_epoch(rec.get("timestamp"))
             if ts is None or ts < cutoff:
                 continue
+        if bool(rec.get("blinding_violation", False)):
+            has_blinding_violation = True
         timed_out = bool(rec.get("timed_out", False))
         exit_code = rec.get("exit_code")
         passed = (not timed_out) and (exit_code == 0)
         if passed:
             has_passing_run = True
         latest_run_failed = not passed
-    return has_passing_run, latest_run_failed
+    return has_passing_run, latest_run_failed, has_blinding_violation
 
 
 class GateDecision(str, Enum):
@@ -205,7 +208,7 @@ class HeuristicDecisionEvaluator(BaseDecisionEvaluator):
         fresh_smoke = smoke_log.exists() and (
             attempt_started_at is None or smoke_log.stat().st_mtime >= attempt_started_at
         )
-        has_passing_run, latest_run_failed = _inspect_commands_log(
+        has_passing_run, latest_run_failed, _ = _inspect_commands_log(
             phase_dir, attempt_started_at=attempt_started_at
         )
         if (
@@ -406,6 +409,7 @@ class DecisionGate:
         attempt_started_at: float | None = None,
         enforce_deliverable_freshness: bool = True,
         force_tier2_review: bool = False,
+        is_unblinded: bool | None = None,
     ) -> Tier1Evaluation:
         """Evaluate node deliverables and emit an OTel `chat` span."""
         plots = plot_paths or [
@@ -420,6 +424,43 @@ class DecisionGate:
         )
 
         start = time.monotonic()
+        node_unblinded = node.requires_unblinded_data if is_unblinded is None else is_unblinded
+        if not node_unblinded:
+            _, _, has_blinding_violation = _inspect_commands_log(
+                phase_dir, attempt_started_at=attempt_started_at
+            )
+            if has_blinding_violation:
+                conf = 0.0
+                decision = GateDecision.HALT_HUMAN_GATE
+                rationale = (
+                    "Blinding violation detected in current-attempt commands.jsonl; "
+                    "halting for human review."
+                )
+                findings = ["blinding_violation"]
+                duration = time.monotonic() - start
+                if self.telemetry is not None:
+                    with self.telemetry.span_chat(model=model_name, node_id=node.id) as span:
+                        self.telemetry.record_usage(
+                            span,
+                            model=model_name,
+                            operation="chat",
+                            input_tokens=0,
+                            output_tokens=0,
+                            duration_seconds=duration,
+                            extra_attributes={
+                                "hep.tier1.confidence": conf,
+                                "hep.tier1.decision": decision.value,
+                            },
+                        )
+                return Tier1Evaluation(
+                    confidence=conf,
+                    decision=decision,
+                    rationale=rationale,
+                    findings=findings,
+                    model=model_name,
+                    duration_seconds=duration,
+                )
+
         if self.telemetry is not None:
             with self.telemetry.span_chat(model=model_name, node_id=node.id) as span:
                 conf, rationale, findings, in_tok, out_tok = self.evaluator.score(

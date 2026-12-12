@@ -204,15 +204,20 @@ def gather_evidence(
             )
         )
     profile = requests.data_profile_request
-    if profile.data_paths:
+    profiler_paths = [p for p in profile.data_paths if not ctx.is_blinded_path(p)]
+    for view in ctx.blinded_views:
+        view_str = str(view)
+        if view_str not in profiler_paths:
+            profiler_paths.append(view_str)
+    if profiler_paths:
         tasks.append(
             (
                 "sub_data_profiler",
                 task(
                     "sub_data_profiler",
                     "planning_data_profile",
-                    f"Inspect paths={profile.data_paths}, trees={profile.expected_trees}.",
-                    data_paths=profile.data_paths,
+                    f"Inspect paths={profiler_paths}, trees={profile.expected_trees}.",
+                    data_paths=profiler_paths,
                 ),
             )
         )

@@ -9,6 +9,7 @@ import click
 
 from orchestrator.environment import WorkspaceEnvironmentError
 from orchestrator.schemas import (
+    NodeStatus,
     ResearchRequestsError,
     load_analysis_input,
     load_dag_plan,
@@ -244,6 +245,8 @@ def run_cmd(
         raise click.ClickException(f"Invalid Planning input: {exc}") from exc
     except WorkspaceEnvironmentError as exc:
         raise click.ClickException(f"Analysis environment: {exc}") from exc
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
 
     if plan is None:  # stopped early via --stop-after
         click.echo(
@@ -258,6 +261,20 @@ def run_cmd(
             )
         )
         return
+
+    halted_nodes = [n for n in plan.nodes if n.status == NodeStatus.HALTED_HUMAN_GATE]
+    if halted_nodes and not quiet:
+        ids = ", ".join(n.id for n in halted_nodes)
+        needs_input = any(
+            ds.blinded for ds in (analysis_input.datasets if analysis_input else [])
+        )
+        input_hint = " --input <ANALYSIS_INPUT.yaml>" if needs_input else ""
+        click.echo(
+            f"Run paused intentionally at human/unblinding gate ({ids}). "
+            f"Resume with: hep-pilot run --resume --approve-gate {halted_nodes[0].id}"
+            f"{input_hint}",
+            err=True,
+        )
 
     summary = {
         "analysis_name": plan.analysis_name,

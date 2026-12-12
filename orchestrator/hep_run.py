@@ -11,12 +11,17 @@ This is an audit and convenience layer, not a sandbox: commands run as the invok
 
 from __future__ import annotations
 
+import glob
+import hashlib
+import itertools
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -92,6 +97,52 @@ def _run_env(workspace: Path) -> dict[str, str] | None:
     return env
 
 
+def _has_blinding_violation(command: Sequence[str], cwd: Path) -> bool:
+    """True if `HEP_BLINDED_DIGESTS` is set and any command arg resolves to a blinded target."""
+    raw_digests = os.environ.get("HEP_BLINDED_DIGESTS", "").strip()
+    if not raw_digests:
+        return False
+    blinded = {d for d in raw_digests.split(os.pathsep) if d}
+    if not blinded:
+        return False
+
+    tokens: list[str] = []
+    for arg in command:
+        tokens.append(arg)
+        if any(ch.isspace() for ch in arg):
+            try:
+                tokens.extend(shlex.split(arg))
+            except ValueError:
+                tokens.extend(arg.split())
+
+    candidates: list[str] = []
+    for tok in tokens:
+        candidates.append(tok)
+        if "=" in tok:
+            candidates.append(tok.split("=", 1)[1])
+
+    for cand in candidates:
+        cleaned = cand.strip().strip("\"'")
+        if not cleaned:
+            continue
+        p = Path(cleaned).expanduser()
+        if not p.is_absolute():
+            p = cwd / p
+        to_hash: list[Path] = []
+        if glob.has_magic(cleaned):
+            literal = list(itertools.takewhile(lambda part: not glob.has_magic(part), p.parts))
+            if literal:
+                to_hash.append(Path(*literal).resolve())
+        elif p.exists() or p.is_symlink():
+            to_hash.append(p.resolve())
+        for resolved in to_hash:
+            for check_path in (resolved, *resolved.parents):
+                digest = hashlib.sha256(str(check_path).encode("utf-8")).hexdigest()
+                if digest in blinded:
+                    return True
+    return False
+
+
 def _execute(
     argv: list[str],
     *,
@@ -104,6 +155,35 @@ def _execute(
 ) -> int:
     start = time.monotonic()
     timed_out = False
+    if kind == "run" and _has_blinding_violation(display, cwd):
+        click.echo(
+            "hep-run: refusing command — an argument resolves to a blinded dataset.",
+            err=True,
+        )
+        try:
+            rel_cwd = str(cwd.relative_to(workspace)) or "."
+        except ValueError:
+            rel_cwd = str(cwd)
+        _append_log(
+            workspace,
+            node_id,
+            {
+                "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+                "kind": kind,
+                "node_id": node_id or None,
+                "role": os.environ.get("HEP_ROLE") or None,
+                "argv": display,
+                "cwd": rel_cwd,
+                "exit_code": 2,
+                "timed_out": False,
+                "blinding_violation": True,
+                "timeout_seconds": timeout,
+                "duration_seconds": 0.0,
+                "env_manager": detect_manager(workspace),
+                "env_lock_hash": lock_hash_for(workspace),
+            },
+        )
+        return 2
     sub_env = _run_env(workspace) if kind == "run" else None
     try:
         proc = subprocess.Popen(argv, cwd=str(cwd), env=sub_env, start_new_session=True)
