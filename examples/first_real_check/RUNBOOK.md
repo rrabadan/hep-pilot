@@ -60,7 +60,7 @@ Inspect items 1–4 in section 7; edit `METHODOLOGY_SPEC.md` or `DAG_PLAN.yaml` 
 
 ## 6b. Execute the DAG (implementers + reviewer)
 Same command without `--planning-only`, plus `--resume` (Planning is skipped; the workspace plan is used).
-After a human gate: `--resume --approve-gate <node_id>`. Progress goes to stderr; status:
+After a human gate (including mandatory unblinding gates on `requires_unblinded_data: true` nodes, which pause intentionally even in `--mode autonomous`): `--resume --approve-gate <node_id>` (also pass `--input <analysis_input.yaml>` when any dataset has `blinded: true`, because workspace `ANALYSIS_INPUT.yaml` redacts blinded paths; use absolute paths for blinded datasets). Progress goes to stderr; status:
 `uv run hep-pilot status --workspace workspace/first_real_check`.
 
 If Planning finds missing inputs (any scout or archaeologist output marked `BLOCKED`; an empty `datasets:` is only a warning) it stops before synthesis,
