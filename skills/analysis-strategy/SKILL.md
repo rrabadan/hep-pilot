@@ -33,8 +33,11 @@ The few things most likely to limit or kill the analysis (dominant backgrounds, 
 ### 6. Systematics
 Which uncertainties cancel in the observable and which remain. Names and the reason, not copied sizes.
 
-### 7. Open items
-Inputs that are missing (data, simulation, an index entry), each with who must supply it. Open items are not DAG nodes.
+### 7. Inter-phase quantities
+List every numerical quantity handed from one phase to another (e.g., $r_\varepsilon$, yields, efficiencies, working points): exact definition/formula, units, the producing phase, and the deliverable file and key that holds it. Downstream phases must read from that file rather than re-deriving under a local convention.
+
+### 8. Open items
+Inputs that are missing (data, simulation, an index entry), each with who must supply it. Open items are not DAG nodes. Do **not** list standard installable Python or conda-forge packages (such as `iminuit`, `scikit-learn`, `zfit`, `pandas`) as user Open items when a workspace `environment` is enabled (`pixi` or `uv`): implementers install those directly via `hep-env add`.
 
 ## Citations and numbers
 - Every number used in section 2 or in a decision is cited. Branching fractions and constants come from the `pdg` tool, never from memory.
