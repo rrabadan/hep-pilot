@@ -188,3 +188,27 @@ def test_provenance_records_lock_hash_and_excludes_env_dirs(ws: Path, fake_pixi:
     assert not any(t.startswith(".pixi/") for t in tracked)
     entry = json.loads((ws / "provenance.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert entry["env_lock_hash"] == lock_hash_for(ws)
+
+
+def test_p0_hep_run_prepends_workspace_src_to_pythonpath(ws: Path, monkeypatch) -> None:
+    import os
+
+    from orchestrator.hep_run import _run_env
+
+    monkeypatch.setenv("PYTHONPATH", "/existing/lib")
+    assert _run_env(ws) is None  # no src/ dir -> env untouched
+
+    src = ws / "src"
+    src.mkdir()
+    (src / "shared_helper.py").write_text("VALUE = 42\n", encoding="utf-8")
+    env_with_src = _run_env(ws)
+    assert env_with_src is not None
+    assert env_with_src["PYTHONPATH"].split(os.pathsep) == [str(src.resolve()), "/existing/lib"]
+    assert os.environ["PYTHONPATH"] == "/existing/lib"
+
+    res = CliRunner().invoke(
+        run_main,
+        ["python", "-c", "import shared_helper; assert shared_helper.VALUE == 42"],
+        env=_hep_env(ws),
+    )
+    assert res.exit_code == 0
