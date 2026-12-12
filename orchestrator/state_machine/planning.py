@@ -58,10 +58,19 @@ class PlanningRunner:
         """Run Planning. Returns False if it stopped early at `stop_after` (plan | gather)."""
         ctx, roles = self.ctx, self.roles
         has_datasets = bool(analysis_input is not None and analysis_input.datasets)
+        has_visible_datasets = bool(
+            analysis_input is not None
+            and any((not ds.blinded) or ds.blinded_view for ds in analysis_input.datasets)
+        )
         if not has_datasets:
             ctx.emit_progress(
                 "Planning: no datasets declared; DATA_PROFILE.md will be empty and "
                 "data-dependent items stay TBD."
+            )
+        elif not has_visible_datasets:
+            ctx.emit_progress(
+                "Planning: all declared datasets are blinded with no blinded_view; "
+                "DATA_PROFILE.md will cover visible data only."
             )
 
         # The catalogue comes first: prepare skips ingesting references that are already in it.
@@ -91,7 +100,8 @@ class PlanningRunner:
             self._archive_stale_artifacts()
             requests = plan_research(ctx, roles, goal, prepare_files)
         for p in requests.data_profile_request.data_paths:
-            ctx.register_data_target(p)
+            if not ctx.is_blinded_path(p):
+                ctx.register_data_target(p)
         if stop_after == "plan":
             ctx.emit_progress(
                 "Planning: stopped after plan step. Review/edit RESEARCH_REQUESTS.yaml, then "
@@ -107,7 +117,7 @@ class PlanningRunner:
                 ctx.emit_progress("Planning: running the sub-agent gather step")
             gather_evidence(ctx, roles, goal, requests, repo_states, reuse_finished=resuming)
             # A BLOCKED output must be gathered again once its inputs are fixed.
-            if not self._blockers(has_datasets):
+            if not self._blockers(has_visible_datasets):
                 mark_gather_complete(ctx)
         report_wishlist(ctx)
         if stop_after == "gather":
@@ -118,7 +128,7 @@ class PlanningRunner:
             return False
 
         # Stage 3: synthesis step (architect writes METHODOLOGY_SPEC.md + DAG_PLAN.yaml)
-        self._check_blocked_inputs(has_datasets=has_datasets, allow_blocked=allow_blocked)
+        self._check_blocked_inputs(has_datasets=has_visible_datasets, allow_blocked=allow_blocked)
         synthesize(ctx, roles, goal, prepare_files)
         return True
 

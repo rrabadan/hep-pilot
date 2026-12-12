@@ -66,7 +66,7 @@ def synthesize(ctx: RunContext, roles: RoleRunner, goal: str, prepare_files: lis
             ctx.workspace_dir / "DAG_PLAN.yaml",
             *discovered_briefs,
         ],
-        data_paths=ctx.data_paths,
+        data_paths=ctx.provenance_data_paths(include_blinded=False),
         command=ctx.command_str,
         status="approved",
     )

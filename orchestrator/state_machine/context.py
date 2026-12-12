@@ -7,6 +7,7 @@ need from it, so their dependencies are declared in one place instead of implied
 from __future__ import annotations
 
 import glob
+import hashlib
 import itertools
 import threading
 from collections.abc import Callable
@@ -16,7 +17,13 @@ from pathlib import Path
 from orchestrator.decision_gate import DecisionGate
 from orchestrator.harness_adapter import MockHandler
 from orchestrator.mcp_client import McpToolClient
-from orchestrator.schemas import HarnessesConfig, McpServersConfig, ThresholdsConfig
+from orchestrator.schemas import (
+    BLINDED_PATH_PLACEHOLDER,
+    DagPlan,
+    HarnessesConfig,
+    McpServersConfig,
+    ThresholdsConfig,
+)
 from orchestrator.state_machine.provenance import GitProvenanceManager
 from orchestrator.telemetry import (
     DEFAULT_MAX_FULL_HASH_BYTES,
@@ -101,6 +108,8 @@ class RunContext:
         )
 
         self.data_paths: list[str | Path] = []
+        self.blinded_data_paths: list[str | Path] = []
+        self.blinded_views: list[str | Path] = []
         self.approved_gates: set[str] = set()
         self._progress_callback = progress_callback
         self._progress_lock = threading.Lock()
@@ -138,11 +147,41 @@ class RunContext:
         if total > limit:
             raise RuntimeError(f"Guardrail exceeded: total cost ${total:.4f} > limit ${limit:.4f}")
 
-    # -- data targets (hashed into provenance) ----------------------------------------------
-    def data_dirs(self) -> list[Path]:
+    # -- data targets & blinding (hashed into provenance) -------------------------------------
+    @property
+    def blinding_active(self) -> bool:
+        """True iff at least one blinded dataset target is registered."""
+        return bool(self.blinded_data_paths)
+
+    def _resolve_target_path(self, target: str | Path) -> Path | None:
+        """Resolved local Path (or literal glob prefix) for `target`, or None for remote URIs."""
+        if is_remote_uri(target):
+            return None
+        if isinstance(target, str):
+            cleaned = target.strip()
+            if not cleaned or cleaned == BLINDED_PATH_PLACEHOLDER:
+                return None
+            if glob.has_magic(cleaned):
+                parts = Path(cleaned).expanduser().parts
+                literal = list(itertools.takewhile(lambda x: not glob.has_magic(x), parts))
+                if not literal:
+                    return None
+                p = Path(*literal)
+                return (p if p.is_absolute() else self.repo_root / p).resolve()
+            p = Path(cleaned).expanduser()
+            return (p if p.is_absolute() else self.repo_root / p).resolve()
+        return target.expanduser().resolve()
+
+    def provenance_data_paths(self, *, include_blinded: bool = False) -> list[str | Path]:
+        """Return registered dataset targets, optionally including blinded paths."""
+        if include_blinded:
+            return [*self.data_paths, *self.blinded_data_paths]
+        return list(self.data_paths)
+
+    def data_dirs(self, *, include_blinded: bool = False) -> list[Path]:
         """Local folders holding the registered data targets (for agents' readable dirs)."""
         dirs: list[Path] = []
-        for target in self.data_paths:
+        for target in self.provenance_data_paths(include_blinded=include_blinded):
             if isinstance(target, str):
                 if is_remote_uri(target):
                     continue
@@ -155,9 +194,11 @@ class RunContext:
                 dirs.append(path)
         return dirs
 
-    def register_data_target(self, raw: str) -> None:
+    def register_data_target(
+        self, raw: str, *, blinded: bool = False, blinded_view: bool = False
+    ) -> None:
         cleaned = raw.strip()
-        if not cleaned:
+        if not cleaned or cleaned == BLINDED_PATH_PLACEHOLDER:
             return
         if is_remote_uri(cleaned):
             target: str | Path = cleaned
@@ -166,6 +207,57 @@ class RunContext:
         else:
             p = Path(cleaned)
             target = p if p.is_absolute() else (self.repo_root / p)
+
+        if blinded:
+            if target not in self.blinded_data_paths:
+                self.blinded_data_paths.append(target)
+                self.provenance.invalidate_data_cache()
+            return
+
         if target not in self.data_paths:
             self.data_paths.append(target)
             self.provenance.invalidate_data_cache()
+        if blinded_view and target not in self.blinded_views:
+            self.blinded_views.append(target)
+
+    def is_blinded_path(self, raw: str) -> bool:
+        """True if `raw` matches the blinded placeholder or any registered blinded target."""
+        cleaned = raw.strip()
+        if not cleaned:
+            return False
+        if cleaned == BLINDED_PATH_PLACEHOLDER:
+            return True
+        if is_remote_uri(cleaned):
+            return any(
+                isinstance(b, str) and b.strip() == cleaned for b in self.blinded_data_paths
+            )
+        cand = self._resolve_target_path(cleaned)
+        if cand is None:
+            return False
+        for b in self.blinded_data_paths:
+            b_path = self._resolve_target_path(b)
+            if b_path is None:
+                continue
+            if cand == b_path or cand.is_relative_to(b_path) or b_path.is_relative_to(cand):
+                return True
+        return False
+
+    def blinded_digests(self) -> list[str]:
+        """Return deduplicated SHA-256 hex digests of resolved local blinded targets."""
+        digests: list[str] = []
+        for b in self.blinded_data_paths:
+            resolved = self._resolve_target_path(b)
+            if resolved is None:
+                continue
+            digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()
+            if digest not in digests:
+                digests.append(digest)
+        return digests
+
+    def is_unblinded(self, plan: DagPlan) -> bool:
+        """True iff any node with `requires_unblinded_data` has started (`phases/<id>/` exists)."""
+        return any(
+            (self.workspace_dir / "phases" / n.id).exists()
+            for n in plan.nodes
+            if n.requires_unblinded_data
+        )

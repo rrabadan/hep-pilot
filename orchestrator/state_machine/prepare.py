@@ -14,6 +14,7 @@ from orchestrator.schemas import (
     IndexedReferences,
     McpServerConfig,
     ReferenceDocument,
+    redact_analysis_input,
     save_analysis_input,
     save_indexed_references,
 )
@@ -31,11 +32,13 @@ def prepare(
     Returns the files written and the captured state of each local reference repo."""
     written: list[Path] = []
     input_path = ctx.workspace_dir / "ANALYSIS_INPUT.yaml"
-    save_analysis_input(analysis_input, input_path)
+    save_analysis_input(redact_analysis_input(analysis_input), input_path)
     written.append(input_path)
 
     for ds in analysis_input.datasets:
-        ctx.register_data_target(ds.path)
+        ctx.register_data_target(ds.path, blinded=ds.blinded)
+        if ds.blinded_view:
+            ctx.register_data_target(ds.blinded_view, blinded=False, blinded_view=True)
 
     repo_states = record_repo_states(ctx, analysis_input)
 

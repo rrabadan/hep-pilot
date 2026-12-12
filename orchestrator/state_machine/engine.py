@@ -12,7 +12,9 @@ from orchestrator.harness_adapter import (
 )
 from orchestrator.mcp_client import McpToolClient
 from orchestrator.schemas import (
+    BLINDED_PATH_PLACEHOLDER,
     AnalysisInput,
+    DagNode,
     DagPlan,
     DecisionLogEntry,
     HarnessesConfig,
@@ -20,12 +22,14 @@ from orchestrator.schemas import (
     NodeStatus,
     ResearchRequestsError,
     ThresholdsConfig,
+    load_analysis_input,
     load_dag_plan,
     load_research_requests,
+    parse_regression_tickets,
     save_dag_plan,
 )
 from orchestrator.state_machine.context import RunContext
-from orchestrator.state_machine.node_runner import NodeRunnerMixin
+from orchestrator.state_machine.node_runner import _POST_REVIEW_HALT_VERDICTS, NodeRunnerMixin
 from orchestrator.state_machine.planning import PlanningRunner
 from orchestrator.state_machine.regression import RegressionMixin
 from orchestrator.state_machine.roles import RoleRunner
@@ -101,9 +105,24 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         dag_path = self.ctx.workspace_dir / "DAG_PLAN.yaml"
         spec_path = self.ctx.workspace_dir / "METHODOLOGY_SPEC.md"
 
-        # The data profiler reads the datasets through `hep-run`, so with datasets the
+        if analysis_input is None and resume:
+            snapshot = self.ctx.workspace_dir / "ANALYSIS_INPUT.yaml"
+            if snapshot.is_file():
+                analysis_input = load_analysis_input(snapshot)
+        if analysis_input is not None and any(
+            ds.path.strip() == BLINDED_PATH_PLACEHOLDER for ds in analysis_input.datasets
+        ):
+            raise ValueError(
+                "Workspace ANALYSIS_INPUT.yaml has redacted blinded dataset path(s); "
+                "pass --input <ANALYSIS_INPUT.yaml> with --resume."
+            )
+
+        # The data profiler reads the datasets through `hep-run`, so with visible datasets the
         # environment is needed during Planning already.
-        has_datasets = bool(analysis_input and analysis_input.datasets)
+        has_datasets = bool(
+            analysis_input
+            and any((not ds.blinded) or ds.blinded_view for ds in analysis_input.datasets)
+        )
         bootstrapped = False
         try:
             if not planning_only or has_datasets:  # fail before Planning spends money
@@ -151,13 +170,32 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 self._bootstrap_environment(analysis_input)
 
             if resume and self.ctx.approved_gates:
-                for node in plan.nodes:
+                tickets_path = self.ctx.workspace_dir / "REGRESSION_TICKETS.md"
+                for node in list(plan.nodes):
                     if (
                         node.id in self.ctx.approved_gates
                         and node.status == NodeStatus.HALTED_HUMAN_GATE
                     ):
-                        node.status = NodeStatus.PENDING
-                save_dag_plan(plan, dag_path)
+                        last_entry = self._last_decision_entry(node.id)
+                        last_verdict = last_entry.get("tier2_verdict") if last_entry else None
+                        if last_verdict in _POST_REVIEW_HALT_VERDICTS:
+                            raw_citations = last_entry.get("citations") if last_entry else None
+                            ticket_ids = (
+                                [str(c) for c in raw_citations if c]
+                                if isinstance(raw_citations, list)
+                                else []
+                            )
+                            self._resume_post_review_approval(
+                                plan=plan,
+                                node=node,
+                                dag_path=dag_path,
+                                spec_path=spec_path,
+                                tickets_path=tickets_path,
+                                ticket_ids=ticket_ids,
+                            )
+                        else:
+                            node.status = NodeStatus.PENDING
+                            save_dag_plan(plan, dag_path)
 
             final_plan = self._run_dag_loop(plan, dag_path)
             self.ctx.emit_progress(
@@ -180,12 +218,17 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         """Record the datasets for provenance when Planning is skipped (a resumed run)."""
         if analysis_input is not None:
             for ds in analysis_input.datasets:
-                self.ctx.register_data_target(ds.path)
+                self.ctx.register_data_target(ds.path, blinded=ds.blinded)
+                if ds.blinded_view:
+                    self.ctx.register_data_target(
+                        ds.blinded_view, blinded=False, blinded_view=True
+                    )
         req_path = self.ctx.workspace_dir / "RESEARCH_REQUESTS.yaml"
         if req_path.exists():
             try:
                 for p in load_research_requests(req_path).data_profile_request.data_paths:
-                    self.ctx.register_data_target(p)
+                    if not self.ctx.is_blinded_path(p):
+                        self.ctx.register_data_target(p)
             except ResearchRequestsError as exc:
                 self.ctx.emit_progress(
                     f"Data paths from RESEARCH_REQUESTS.yaml not recorded: {exc}"
@@ -207,17 +250,55 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
             )
             env_mgr.bootstrap()
 
+    def _build_gate_halt_summary(
+        self, plan: DagPlan, node: DagNode, tickets_path: Path
+    ) -> str:
+        """Summarize ancestors, reviews, open tickets, sensitivity outputs, and resume cmd."""
+        kind = "unblinding human_gate" if node.requires_unblinded_data else "human_gate"
+        ancestors = plan.ancestors(node.id)
+        anc_entries: list[str] = []
+        sens_deliverables: list[str] = []
+        sens_keywords = ("sensitiv", "pseudo", "asimov", "expected")
+        for aid in ancestors:
+            a_node = plan.get_node(aid)
+            rev_path = self.ctx.workspace_dir / "phases" / aid / f"REVIEW_{aid}.md"
+            rev_label = f"phases/{aid}/REVIEW_{aid}.md" if rev_path.is_file() else "no review"
+            anc_entries.append(f"{aid} [{a_node.status.value}, {rev_label}]")
+            node_matches = any(k in aid.lower() or k in a_node.name.lower() for k in sens_keywords)
+            for rel in a_node.deliverables:
+                deliv = self.ctx.workspace_dir / "phases" / aid / rel
+                if deliv.exists() and (
+                    node_matches or any(k in rel.lower() for k in sens_keywords)
+                ):
+                    sens_deliverables.append(f"phases/{aid}/{rel}")
+
+        open_tickets = [
+            f"{t.ticket_id} ({t.source_node}->{t.target_node}: {t.summary})"
+            for t in parse_regression_tickets(tickets_path)
+            if t.status == "open"
+        ]
+        input_flag = " --input <ANALYSIS_INPUT.yaml>" if self.ctx.blinding_active else ""
+        approve_cmd = f"hep-pilot run --resume --approve-gate {node.id}{input_flag}"
+        sens_str = ", ".join(sens_deliverables) if sens_deliverables else "none"
+        return (
+            f"[{node.id}] halted at {kind} | "
+            f"ancestors: {', '.join(anc_entries) if anc_entries else 'none'} | "
+            f"open_tickets: {', '.join(open_tickets) if open_tickets else 'none'} | "
+            f"expected_sensitivity: {sens_str} | "
+            f"approve with: {approve_cmd}"
+        )
+
     def _run_dag_loop(
         self,
         plan: DagPlan,
         dag_path: Path,
     ) -> DagPlan:
         spec_path = self.ctx.workspace_dir / "METHODOLOGY_SPEC.md"
-        methodology_text = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
         tickets_path = self.ctx.workspace_dir / "REGRESSION_TICKETS.md"
 
         while not plan.is_complete():
             self.ctx.check_budget()
+            methodology_text = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
             ready = plan.ready_nodes()
             if not ready:
                 halted = [n.id for n in plan.nodes if n.status == NodeStatus.HALTED_HUMAN_GATE]
@@ -230,24 +311,22 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
 
             node = ready[0]
             if (
-                self.ctx.mode == "gated"
-                and node.human_gate
+                node.human_gate
+                and (self.ctx.mode == "gated" or node.requires_unblinded_data)
                 and node.id not in self.ctx.approved_gates
             ):
                 node.status = NodeStatus.HALTED_HUMAN_GATE
                 save_dag_plan(plan, dag_path)
+                halt_summary = self._build_gate_halt_summary(plan, node, tickets_path)
                 self.ctx.decision_logger.log(
                     DecisionLogEntry(
                         node_id=node.id,
                         agent_role="orchestrator",
-                        proposal=f"Paused at human_gate for node '{node.id}'",
+                        proposal=halt_summary,
                         tier2_verdict="halted_human_gate",
                     )
                 )
-                self.ctx.emit_progress(
-                    f"[{node.id}] halted at human_gate "
-                    f"(resume with --resume --approve-gate {node.id})"
-                )
+                self.ctx.emit_progress(halt_summary)
                 return plan
 
             self._execute_single_node(
