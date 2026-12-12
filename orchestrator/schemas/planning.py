@@ -2,12 +2,36 @@
 
 from __future__ import annotations
 
+import glob
+import itertools
+import os
 import re
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+BLINDED_PATH_PLACEHOLDER = "<blinded>"
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _local_dataset_bounds(raw: str) -> tuple[Path, Path] | None:
+    """Return `(target, directory)` for a local dataset path/glob, or None for remote URIs."""
+    cleaned = raw.strip()
+    if not cleaned or cleaned == BLINDED_PATH_PLACEHOLDER or _URI_SCHEME_RE.match(cleaned):
+        return None
+    if glob.has_magic(cleaned):
+        parts = Path(cleaned).expanduser().parts
+        literal = list(itertools.takewhile(lambda x: not glob.has_magic(x), parts))
+        if not literal:
+            return None
+        prefix = Path(*literal).resolve()
+        return prefix, prefix
+    expanded = Path(cleaned).expanduser()
+    resolved = expanded.resolve() if expanded.is_absolute() else Path(os.path.abspath(expanded))
+    is_dir = cleaned.endswith(("/", os.sep)) or resolved.is_dir()
+    return resolved, (resolved if is_dir else resolved.parent)
 
 # ---------------------------------------------------------------------------
 # Per-Analysis Input Manifest (`ANALYSIS_INPUT.yaml`) & Indexed Refs
@@ -48,6 +72,17 @@ class DatasetInput(BaseModel):
     path: str
     tree: str = "Events"
     notes: str = ""
+    blinded: bool = False
+    blinded_view: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_blinded_view(self) -> DatasetInput:
+        if self.blinded_view is not None:
+            stripped = self.blinded_view.strip()
+            self.blinded_view = stripped or None
+        if self.blinded_view is not None and not self.blinded:
+            raise ValueError("DatasetInput.blinded_view is only valid when blinded=True.")
+        return self
 
 
 class EnvironmentSpec(BaseModel):
@@ -69,6 +104,42 @@ class AnalysisInput(BaseModel):
     reference_repos: list[ReferenceRepo] = Field(default_factory=list)
     datasets: list[DatasetInput] = Field(default_factory=list)
     environment: EnvironmentSpec = Field(default_factory=EnvironmentSpec)
+
+    @model_validator(mode="after")
+    def _validate_blinded_directories(self) -> AnalysisInput:
+        blinded: list[tuple[str, Path, Path]] = []
+        visible: list[tuple[str, Path]] = []
+        for ds in self.datasets:
+            if ds.blinded:
+                bounds = _local_dataset_bounds(ds.path)
+                if bounds is not None:
+                    blinded.append((ds.path, bounds[0], bounds[1]))
+                if ds.blinded_view:
+                    view_bounds = _local_dataset_bounds(ds.blinded_view)
+                    if view_bounds is not None:
+                        visible.append((ds.blinded_view, view_bounds[1]))
+            else:
+                bounds = _local_dataset_bounds(ds.path)
+                if bounds is not None:
+                    visible.append((ds.path, bounds[1]))
+
+        for b_raw, b_target, b_dir in blinded:
+            for v_raw, v_dir in visible:
+                if b_dir == v_dir or b_target.is_relative_to(v_dir):
+                    raise ValueError(
+                        f"Blinded dataset '{b_raw}' shares directory '{v_dir}' with visible "
+                        f"dataset/view '{v_raw}'. Place blinded data in a separate directory."
+                    )
+        return self
+
+
+def redact_analysis_input(manifest: AnalysisInput) -> AnalysisInput:
+    """Return a copy of `manifest` with blinded dataset paths replaced by `<blinded>`."""
+    copy = manifest.model_copy(deep=True)
+    for ds in copy.datasets:
+        if ds.blinded:
+            ds.path = BLINDED_PATH_PLACEHOLDER
+    return copy
 
 
 class IndexedReference(BaseModel):

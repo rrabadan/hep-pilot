@@ -169,7 +169,7 @@ def mark_tickets_resolved(
 
 _REVIEW_VERDICT_RE = re.compile(
     r"^\s*(?:[-*#]+\s*)?(?:\*\*verdict:\*\*|\*\*verdict\*\*\s*:|\*\*verdict\s*:|verdict\s*:)"
-    r"\s*(?:\*\*)?`?(approved|rejected|regressed|retry|failed)`?\b",
+    r"\s*(?:\*\*)?`?(approved|rejected|regressed|retry|failed|needs[_ ]amendment)`?\b",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -180,15 +180,22 @@ _DOWNSTREAM_IMPACT_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+_BLINDING_CHECK_RE = re.compile(
+    r"^\s*(?:[-*#]+\s*)?"
+    r"(?:\*\*blinding\s+check:\*\*|\*\*blinding\s+check\*\*\s*:|\*\*blinding\s+check\s*:|blinding\s+check\s*:)"
+    r"\s*(?:\*\*)?`?(pass|violation)`?\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 
 def parse_review_verdict(path: Path) -> str | None:
-    """Parse lowercase Tier-2 verdict (`approved|rejected|regressed|retry|failed`) from review."""
+    """Parse lowercase Tier-2 verdict (`approved|rejected|regressed|retry|failed|needs_amendment`)."""  # noqa: E501
     if not path.exists():
         return None
     text = path.read_text(encoding="utf-8")
     matches = list(_REVIEW_VERDICT_RE.finditer(text))
     # Last match wins: the final conclusion supersedes quoted/template/draft lines.
-    return matches[-1].group(1).lower() if matches else None
+    return matches[-1].group(1).lower().replace(" ", "_") if matches else None
 
 
 def parse_downstream_impact(path: Path) -> str | None:
@@ -197,6 +204,15 @@ def parse_downstream_impact(path: Path) -> str | None:
         return None
     text = path.read_text(encoding="utf-8")
     matches = list(_DOWNSTREAM_IMPACT_RE.finditer(text))
+    return matches[-1].group(1).lower() if matches else None
+
+
+def parse_blinding_check(path: Path) -> str | None:
+    """Parse lowercase `Blinding check: pass | violation` from a blinded node review."""
+    if not path.exists():
+        return None
+    text = path.read_text(encoding="utf-8")
+    matches = list(_BLINDING_CHECK_RE.finditer(text))
     return matches[-1].group(1).lower() if matches else None
 
 

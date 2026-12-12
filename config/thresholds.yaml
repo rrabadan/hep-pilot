@@ -9,6 +9,7 @@ tier1:
 guardrails:
   max_retries_per_node: 3
   max_regressions_per_node: 3
+  max_spec_amendments: 3
   max_total_cost_usd: 25.0
   max_parallel_subagents: 4
   max_local_command_seconds: 1800 # per `hep-run` command in the workspace environment
