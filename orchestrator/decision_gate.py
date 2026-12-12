@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,70 @@ from orchestrator.blocked import brief_is_blocked
 from orchestrator.harness_adapter import AgentResult
 from orchestrator.schemas import DagNode, Tier1Config
 from orchestrator.telemetry import TelemetryManager
+
+
+def _newest_mtime(path: Path) -> float | None:
+    """Return mtime for a file or the newest contained file for a directory."""
+    try:
+        if path.is_file():
+            return path.stat().st_mtime
+        if path.is_dir():
+            mtimes = [p.stat().st_mtime for p in path.rglob("*") if p.is_file()]
+            return max(mtimes) if mtimes else None
+    except OSError:
+        return None
+    return None
+
+
+def _parse_iso_epoch(raw: object) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _inspect_commands_log(
+    phase_dir: Path, *, attempt_started_at: float | None = None
+) -> tuple[bool, bool]:
+    """Inspect `commands.jsonl`: return `(has_passing_run, latest_run_failed)` for this attempt."""
+    log_path = phase_dir / "commands.jsonl"
+    if not log_path.is_file():
+        return False, False
+    has_passing_run = False
+    latest_run_failed = False
+    cutoff = math.floor(attempt_started_at) if attempt_started_at is not None else None
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False, False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            rec = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("kind", "run")) != "run":
+            continue
+        if cutoff is not None:
+            ts = _parse_iso_epoch(rec.get("timestamp"))
+            if ts is None or ts < cutoff:
+                continue
+        timed_out = bool(rec.get("timed_out", False))
+        exit_code = rec.get("exit_code")
+        passed = (not timed_out) and (exit_code == 0)
+        if passed:
+            has_passing_run = True
+        latest_run_failed = not passed
+    return has_passing_run, latest_run_failed
 
 
 class GateDecision(str, Enum):
@@ -55,6 +121,8 @@ class BaseDecisionEvaluator(ABC):
         phase_dir: Path,
         methodology_excerpt: str,
         plot_paths: list[Path],
+        attempt_started_at: float | None = None,
+        enforce_deliverable_freshness: bool = True,
     ) -> tuple[float, str, list[str], int, int]:
         """Return `(confidence, rationale, findings, input_tokens, output_tokens)`."""
 
@@ -70,6 +138,8 @@ class HeuristicDecisionEvaluator(BaseDecisionEvaluator):
         phase_dir: Path,
         methodology_excerpt: str,
         plot_paths: list[Path],
+        attempt_started_at: float | None = None,
+        enforce_deliverable_freshness: bool = True,
     ) -> tuple[float, str, list[str], int, int]:
         if not agent_result.success:
             return (
@@ -91,19 +161,31 @@ class HeuristicDecisionEvaluator(BaseDecisionEvaluator):
         findings: list[str] = []
         score = 1.0
 
-        # 1. Deliverables existence and non-emptiness
+        # 1. Deliverables existence, non-emptiness, and freshness
         missing: list[str] = []
         empty: list[str] = []
+        stale: list[str] = []
         for rel in node.deliverables:
             target = phase_dir / rel
             if not target.exists():
                 missing.append(rel)
             elif target.is_file() and target.stat().st_size == 0:
                 empty.append(rel)
+            elif attempt_started_at is not None and enforce_deliverable_freshness:
+                mtime = _newest_mtime(target)
+                if mtime is None or mtime < attempt_started_at:
+                    stale.append(rel)
 
+        if missing or stale:
+            bad_count = len(missing) + len(stale)
+            penalty = (
+                0.60 if bad_count >= len(node.deliverables) else min(0.60, 0.30 * bad_count)
+            )
+            score -= penalty
         if missing:
-            score -= min(0.60, 0.30 * len(missing))
             findings.append(f"Missing deliverables: {', '.join(missing)}")
+        if stale:
+            findings.append(f"Stale deliverables: {', '.join(stale)}")
         if empty:
             score -= min(0.30, 0.15 * len(empty))
             findings.append(f"Empty deliverables: {', '.join(empty)}")
@@ -118,11 +200,24 @@ class HeuristicDecisionEvaluator(BaseDecisionEvaluator):
             score = min(score, 0.30)
             findings.append(f"Deliverable marked BLOCKED: {', '.join(blocked)}")
 
-        # 2. Smoke test verification
+        # 2. Execution evidence from the current attempt
         smoke_log = phase_dir / "smoke_test.log"
-        if not smoke_log.exists() and not agent_result.metadata.get("smoke_test_passed", False):
+        fresh_smoke = smoke_log.exists() and (
+            attempt_started_at is None or smoke_log.stat().st_mtime >= attempt_started_at
+        )
+        has_passing_run, latest_run_failed = _inspect_commands_log(
+            phase_dir, attempt_started_at=attempt_started_at
+        )
+        if (
+            not fresh_smoke
+            and not agent_result.metadata.get("smoke_test_passed", False)
+            and not has_passing_run
+        ):
             score -= 0.15
-            findings.append("No smoke_test.log found")
+            findings.append("No fresh smoke_test.log or passing hep-run command found")
+        if latest_run_failed:
+            score -= 0.20
+            findings.append("Latest hep-run command failed or timed out")
 
         # 3. Citations grounded
         if not agent_result.citations:
@@ -219,6 +314,8 @@ class GeminiDecisionEvaluator(BaseDecisionEvaluator):
         phase_dir: Path,
         methodology_excerpt: str,
         plot_paths: list[Path],
+        attempt_started_at: float | None = None,
+        enforce_deliverable_freshness: bool = True,
     ) -> tuple[float, str, list[str], int, int]:
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         if not api_key:
@@ -229,6 +326,8 @@ class GeminiDecisionEvaluator(BaseDecisionEvaluator):
                 phase_dir=phase_dir,
                 methodology_excerpt=methodology_excerpt,
                 plot_paths=plot_paths,
+                attempt_started_at=attempt_started_at,
+                enforce_deliverable_freshness=enforce_deliverable_freshness,
             )
 
         url = (
@@ -281,15 +380,19 @@ class DecisionGate:
             self.evaluator = HeuristicDecisionEvaluator()
         self.telemetry = telemetry
 
-    def route_confidence(self, confidence: float, *, mode: str) -> GateDecision:
+    def route_confidence(
+        self, confidence: float, *, mode: str, force_review: bool = False
+    ) -> GateDecision:
         """Map confidence score to deterministic routing decision."""
+        if confidence < self.config.escalate_threshold:
+            if mode == "gated":
+                return GateDecision.HALT_HUMAN_GATE
+            return GateDecision.RETRY
+        if self.config.require_tier2_review or force_review:
+            return GateDecision.ESCALATE_TIER2
         if confidence >= self.config.auto_approve_threshold:
             return GateDecision.AUTO_APPROVE
-        if confidence >= self.config.escalate_threshold:
-            return GateDecision.ESCALATE_TIER2
-        if mode == "gated":
-            return GateDecision.HALT_HUMAN_GATE
-        return GateDecision.RETRY
+        return GateDecision.ESCALATE_TIER2
 
     def evaluate(
         self,
@@ -300,6 +403,9 @@ class DecisionGate:
         methodology_excerpt: str,
         mode: str,
         plot_paths: list[Path] | None = None,
+        attempt_started_at: float | None = None,
+        enforce_deliverable_freshness: bool = True,
+        force_tier2_review: bool = False,
     ) -> Tier1Evaluation:
         """Evaluate node deliverables and emit an OTel `chat` span."""
         plots = plot_paths or [
@@ -322,9 +428,13 @@ class DecisionGate:
                     phase_dir=phase_dir,
                     methodology_excerpt=methodology_excerpt,
                     plot_paths=plots,
+                    attempt_started_at=attempt_started_at,
+                    enforce_deliverable_freshness=enforce_deliverable_freshness,
                 )
                 duration = time.monotonic() - start
-                decision = self.route_confidence(conf, mode=mode)
+                decision = self.route_confidence(
+                    conf, mode=mode, force_review=force_tier2_review
+                )
                 self.telemetry.record_usage(
                     span,
                     model=model_name,
@@ -344,9 +454,11 @@ class DecisionGate:
                 phase_dir=phase_dir,
                 methodology_excerpt=methodology_excerpt,
                 plot_paths=plots,
+                attempt_started_at=attempt_started_at,
+                enforce_deliverable_freshness=enforce_deliverable_freshness,
             )
             duration = time.monotonic() - start
-            decision = self.route_confidence(conf, mode=mode)
+            decision = self.route_confidence(conf, mode=mode, force_review=force_tier2_review)
 
         return Tier1Evaluation(
             confidence=conf,
