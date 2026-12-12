@@ -29,10 +29,15 @@ class RegressionTicket(BaseModel):
     source_node: str
     target_node: str
     severity: Literal["critical", "high", "medium", "low"] = "high"
+    invalidates_outputs: bool | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     summary: str
     evidence: str = ""
     requested_fix: str = ""
+
+    def effective_invalidates_outputs(self) -> bool:
+        """Whether this ticket invalidates downstream-consumed deliverables (fail-safe True)."""
+        return True if self.invalidates_outputs is None else self.invalidates_outputs
 
 
 _TICKET_HEADER_RE = re.compile(r"^##\s+Ticket\s+([A-Za-z0-9_.-]+)\s*$")
@@ -83,6 +88,12 @@ def parse_regression_tickets(path: Path) -> list[RegressionTicket]:
             sev_val = fields.get("severity", "high").lower()
             if sev_val not in ("critical", "high", "medium", "low"):
                 sev_val = "high"
+            raw_inv = fields.get("invalidates_outputs", "").strip().lower()
+            inv_val: bool | None = None
+            if raw_inv in ("true", "yes", "1"):
+                inv_val = True
+            elif raw_inv in ("false", "no", "0"):
+                inv_val = False
             tickets.append(
                 RegressionTicket(
                     ticket_id=ticket_id,
@@ -90,6 +101,7 @@ def parse_regression_tickets(path: Path) -> list[RegressionTicket]:
                     source_node=fields["source_node"],
                     target_node=fields["target_node"],
                     severity=sev_val,  # type: ignore[arg-type]
+                    invalidates_outputs=inv_val,
                     created_at=fields.get("created_at", utc_now_iso()),
                     summary=fields["summary"],
                     evidence=fields.get("evidence", ""),
@@ -110,6 +122,11 @@ def format_regression_tickets(tickets: list[RegressionTicket]) -> str:
                 f"- **source_node**: {t.source_node}",
                 f"- **target_node**: {t.target_node}",
                 f"- **severity**: {t.severity}",
+                *(
+                    [f"- **invalidates_outputs**: {str(t.invalidates_outputs).lower()}"]
+                    if t.invalidates_outputs is not None
+                    else []
+                ),
                 f"- **created_at**: {t.created_at}",
                 f"- **summary**: {t.summary}",
                 f"- **evidence**: {t.evidence}",
@@ -134,12 +151,15 @@ def append_regression_ticket(ticket: RegressionTicket, path: Path) -> None:
     save_regression_tickets(tickets, path)
 
 
-def mark_tickets_resolved(target_node: str, path: Path) -> list[str]:
-    """Mark all open tickets targeting `target_node` as resolved. Returns resolved IDs."""
+def mark_tickets_resolved(
+    target_node: str, path: Path, *, exclude_ids: set[str] | None = None
+) -> list[str]:
+    """Mark open tickets targeting `target_node` as resolved, skipping `exclude_ids`."""
     tickets = parse_regression_tickets(path)
+    excluded = exclude_ids or set()
     resolved_ids: list[str] = []
     for t in tickets:
-        if t.target_node == target_node and t.status == "open":
+        if t.target_node == target_node and t.status == "open" and t.ticket_id not in excluded:
             t.status = "resolved"
             resolved_ids.append(t.ticket_id)
     if resolved_ids:
@@ -153,6 +173,13 @@ _REVIEW_VERDICT_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+_DOWNSTREAM_IMPACT_RE = re.compile(
+    r"^\s*(?:[-*#]+\s*)?"
+    r"(?:\*\*downstream\s+impact:\*\*|\*\*downstream\s+impact\*\*\s*:|\*\*downstream\s+impact\s*:|downstream\s+impact\s*:)"
+    r"\s*(?:\*\*)?`?(none|changed)`?\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 
 def parse_review_verdict(path: Path) -> str | None:
     """Parse lowercase Tier-2 verdict (`approved|rejected|regressed|retry|failed`) from review."""
@@ -161,6 +188,15 @@ def parse_review_verdict(path: Path) -> str | None:
     text = path.read_text(encoding="utf-8")
     matches = list(_REVIEW_VERDICT_RE.finditer(text))
     # Last match wins: the final conclusion supersedes quoted/template/draft lines.
+    return matches[-1].group(1).lower() if matches else None
+
+
+def parse_downstream_impact(path: Path) -> str | None:
+    """Parse lowercase `Downstream impact: none | changed` from an in-place re-run review."""
+    if not path.exists():
+        return None
+    text = path.read_text(encoding="utf-8")
+    matches = list(_DOWNSTREAM_IMPACT_RE.finditer(text))
     return matches[-1].group(1).lower() if matches else None
 
 

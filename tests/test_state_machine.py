@@ -1023,3 +1023,420 @@ def test_gather_resume_scopes_finished_turns_and_query_matching(tmp_path: Path) 
         "lit_fit.md",
         "lit_planning_lit_fit.md",
     ]
+
+
+def _seed_dag(ws: Path, nodes: list[DagNode]) -> None:
+    from orchestrator.schemas import save_dag_plan
+
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+    save_dag_plan(DagPlan(analysis_name="p0_test", goal="g", nodes=nodes), ws / "DAG_PLAN.yaml")
+
+
+@pytest.mark.parametrize(
+    ("case_name", "inv_flag", "verdict", "target", "expect_target_runs", "expect_desc_runs"),
+    [
+        ("invalidating_true", True, "regressed", "a", 2, 2),
+        ("omitted_flag_fail_safe", None, "regressed", "a", 2, 2),
+        ("false_approved_source", False, "approved", "a", 2, 1),
+        ("false_regressed_source", False, "regressed", "a", 2, 1),
+        ("self_ticket_stays_open", False, "approved", "c", 1, 1),
+        ("rejected_without_ticket", None, "rejected", None, 1, 1),
+    ],
+)
+def test_p0_ticket_and_verdict_routing(
+    tmp_path: Path,
+    case_name: str,
+    inv_flag: bool | None,
+    verdict: str,
+    target: str | None,
+    expect_target_runs: int,
+    expect_desc_runs: int,
+) -> None:
+    from orchestrator.schemas import parse_regression_tickets
+
+    # Verify invalidates_outputs parse/format round-trip
+    rt_path = tmp_path / "rt.md"
+    for tid, flag, expected_eff in [("T1", True, True), ("T2", False, False), ("T3", None, True)]:
+        append_regression_ticket(
+            RegressionTicket(
+                ticket_id=tid,
+                source_node="c",
+                target_node="a",
+                invalidates_outputs=flag,
+                summary="s",
+            ),
+            rt_path,
+        )
+        parsed = {t.ticket_id: t for t in parse_regression_tickets(rt_path)}
+        assert parsed[tid].invalidates_outputs is flag
+        assert parsed[tid].effective_invalidates_outputs() is expected_eff
+
+    ws = tmp_path / "ws"
+    _seed_dag(
+        ws,
+        [
+            DagNode(id="a", name="A", description="a", deliverables=["a.json"]),
+            DagNode(id="b", name="B", description="b", depends_on=["a"], deliverables=["b.json"]),
+            DagNode(id="c", name="C", description="c", depends_on=["a"], deliverables=["c.json"]),
+        ],
+    )
+    runs = {"a": 0, "b": 0, "c": 0}
+    filed = {"done": False}
+
+    def impl(role_prompt, ctx, skills, mcps):
+        runs[ctx.node_id] += 1
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / f"{ctx.node_id}.json").write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        conf = 0.72 if ctx.node_id == "c" else 0.95
+        return AgentResult(
+            success=True,
+            summary="ok",
+            citations=["core §1"],
+            metadata={"tier1_confidence_override": conf},
+        )
+
+    def rev(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        if not filed["done"]:
+            filed["done"] = True
+            if target is not None:
+                append_regression_ticket(
+                    RegressionTicket(
+                        ticket_id="TKT-1",
+                        source_node=ctx.node_id,
+                        target_node=target,
+                        severity="low" if inv_flag is False else "high",
+                        invalidates_outputs=inv_flag,
+                        summary="fix",
+                        requested_fix="fix",
+                    ),
+                    ws / "REGRESSION_TICKETS.md",
+                )
+            (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+                f"# Review\n\n- **Verdict**: {verdict.upper()}\n", encoding="utf-8"
+            )
+            return AgentResult(success=True, summary=verdict)
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            "# Review\n\n- **Verdict**: APPROVED\nDownstream impact: NONE\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="approved")
+
+    plan = OrchestratorEngine(
+        repo_root=Path(__file__).resolve().parent.parent,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
+        mcp_config=McpServersConfig(),
+        override_adapter="mock",
+        mock_handlers={"implementer": impl, "adversarial_reviewer": rev},
+    ).run(goal="g", resume=True)
+
+    assert plan is not None and plan.is_complete()
+    assert runs["a"] == expect_target_runs
+    assert runs["b"] == expect_desc_runs
+    if case_name == "false_regressed_source":
+        assert runs["c"] == 2 and plan.get_node("c").retries == 0
+    elif case_name == "false_approved_source":
+        assert runs["c"] == 1
+    elif case_name == "self_ticket_stays_open":
+        assert runs["c"] == 1
+        assert parse_regression_tickets(ws / "REGRESSION_TICKETS.md")[0].status == "open"
+    elif case_name == "rejected_without_ticket":
+        assert runs["c"] == 2 and plan.get_node("c").retries == 1
+
+
+def test_p0_full_invalidation_preserves_scripts_resets_gate_and_rejects_noop(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import os
+    import time
+
+    from orchestrator.state_machine import regression as reg_mod
+
+    monkeypatch.setattr(reg_mod, "SNAPSHOT_MAX_FILE_BYTES", 100)
+    ws = tmp_path / "ws"
+    _seed_dag(
+        ws,
+        [
+            DagNode(
+                id="a", name="A", description="a", deliverables=["a.json"], human_gate=True
+            ),
+            DagNode(
+                id="b", name="B", description="b", depends_on=["a"], deliverables=["b.json"]
+            ),
+            DagNode(
+                id="c", name="C", description="c", depends_on=["b"], deliverables=["c.json"]
+            ),
+        ],
+    )
+    (ws / "phases" / "c").mkdir(parents=True)
+    a_calls = {"n": 0}
+    regressed = {"done": False}
+
+    def impl(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        if ctx.node_id == "a":
+            a_calls["n"] += 1
+            if a_calls["n"] == 1:
+                (pdir / "script.py").write_text("# working\n", encoding="utf-8")
+                (pdir / "a.json").write_text('{"x": 1}', encoding="utf-8")
+                (pdir / "big.bin").write_bytes(b"x" * 150)
+                (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+            # Second call (no-op): touches nothing!
+            return AgentResult(success=True, summary="ran a", citations=["core §1"])
+        (pdir / "b.json").write_text('{"y": 2}', encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(
+            success=True,
+            summary="ran b",
+            citations=["core §1"],
+            metadata={"tier1_confidence_override": 0.72},
+        )
+
+    def rev(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        if not regressed["done"] and ctx.node_id == "b":
+            regressed["done"] = True
+            append_regression_ticket(
+                RegressionTicket(
+                    ticket_id="TKT-FULL",
+                    source_node="b",
+                    target_node="a",
+                    invalidates_outputs=True,
+                    summary="fix a",
+                ),
+                ws / "REGRESSION_TICKETS.md",
+            )
+            (pdir / "REVIEW_b.md").write_text("# R\n\n- **Verdict**: REGRESSED\n", encoding="utf-8")
+            return AgentResult(success=True, summary="regressed")
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            "# R\n\n- **Verdict**: APPROVED\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="approved")
+
+    repo_root = Path(__file__).resolve().parent.parent
+    # Run in gated mode with `a` approved: after `b` invalidates `a`, `a` must halt again!
+    plan = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
+        mcp_config=McpServersConfig(),
+        mode="gated",
+        override_adapter="mock",
+        mock_handlers={"implementer": impl, "adversarial_reviewer": rev},
+    ).run(goal="g", resume=True, approved_gates={"a"})
+
+    assert plan is not None and not plan.is_complete()
+    assert plan.get_node("a").status == NodeStatus.HALTED_HUMAN_GATE
+    assert (ws / "phases" / "a" / "script.py").is_file()
+    assert not (ws / "phases" / "a" / "REVIEW_a.md").exists()
+    assert not (ws / "phases" / "a" / "smoke_test.log").exists()
+    snap = next((ws / ".invalidated").glob("*_TKT-FULL/a"))
+    assert (snap / "a.json").is_file() and not (snap / "big.bin").exists()
+    snap_names = [p.name for p in reg_mod.snapshot_text_files(snap)]
+    assert "a.json" in snap_names and "script.py" not in snap_names
+    assert reg_mod.latest_phase_snapshot(ws, "c") is None
+
+    # Age `a.json` so a no-op re-run fails Tier-1 freshness check
+    old = time.time() - 15.0
+    os.utime(ws / "phases" / "a" / "a.json", (old, old))
+    plan2 = OrchestratorEngine(
+        repo_root=repo_root,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
+        mcp_config=McpServersConfig(),
+        mode="gated",
+        override_adapter="mock",
+        mock_handlers={"implementer": impl, "adversarial_reviewer": rev},
+    ).run(goal="g", resume=True, approved_gates={"a"})
+    assert plan2.get_node("a").status == NodeStatus.HALTED_HUMAN_GATE
+    assert "Stale deliverables" in (plan2.get_node("a").last_error or "")
+
+    # Snapshots older than the newest *_planning_rerun directory are ignored
+    (ws / ".invalidated" / "99991231T235958Z_planning_rerun").mkdir()
+    assert reg_mod.latest_phase_snapshot(ws, "a") is None
+    newer = ws / ".invalidated" / "99991231T235959Z_TKT-NEW" / "a"
+    newer.mkdir(parents=True)
+    assert reg_mod.latest_phase_snapshot(ws, "a") == newer
+
+
+@pytest.mark.parametrize(
+    ("has_eff", "source_verdict", "impact_line", "expect_eff_runs"),
+    [
+        (True, "approved", "Downstream impact: NONE", 1),
+        (True, "approved", "Downstream impact: CHANGED", 2),
+        (True, "approved", "", 2),
+        (False, "regressed", "", 0),
+    ],
+)
+def test_p0_inplace_rerun_comparison_and_downstream_impact(
+    tmp_path: Path,
+    has_eff: bool,
+    source_verdict: str,
+    impact_line: str,
+    expect_eff_runs: int,
+) -> None:
+    import os
+    import time
+
+    ws = tmp_path / "ws"
+    nodes = [DagNode(id="mva", name="MVA", description="mva", deliverables=["mva.md", "wp.yaml"])]
+    if has_eff:
+        nodes.append(
+            DagNode(
+                id="eff", name="Eff", description="eff", depends_on=["mva"], deliverables=["e.json"]
+            )
+        )
+    nodes.append(
+        DagNode(
+            id="mass_model",
+            name="Mass",
+            description="mass",
+            depends_on=["mva"],
+            deliverables=["fit.json"],
+        )
+    )
+    _seed_dag(ws, nodes)
+    runs = {"mva": 0, "eff": 0, "mass_model": 0}
+    regressed = {"done": False}
+    mva_rev_files: list[Path] = []
+    mva_rev_prompts: list[str] = []
+
+    def impl(role_prompt, ctx, skills, mcps):
+        runs[ctx.node_id] += 1
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        if ctx.node_id == "mva":
+            if runs["mva"] == 1:
+                (pdir / "mva.md").write_text("v1\n", encoding="utf-8")
+                (pdir / "wp.yaml").write_text("cut: 0.8\n", encoding="utf-8")
+                old = time.time() - 20.0
+                os.utime(pdir / "wp.yaml", (old, old))  # aged before re-run!
+                meta = {"tier1_confidence_override": 0.95}
+            else:
+                (pdir / "mva.md").write_text("v2\n", encoding="utf-8")  # wp.yaml untouched -> stale
+                meta = {}  # real Tier-1 heuristic must waive freshness & force Tier-2 review
+            (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+            return AgentResult(success=True, summary="ok", citations=["core §1"], metadata=meta)
+        if ctx.node_id == "eff":
+            (pdir / "e.json").write_text('{"r": 0.9}', encoding="utf-8")
+            (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+            return AgentResult(
+                success=True,
+                summary="ok",
+                citations=["core §1"],
+                metadata={"tier1_confidence_override": 0.95},
+            )
+        (pdir / "fit.json").write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        conf = 0.72 if not regressed["done"] else 0.95
+        return AgentResult(
+            success=True,
+            summary="ok",
+            citations=["core §1"],
+            metadata={"tier1_confidence_override": conf},
+        )
+
+    def rev(role_prompt, ctx, skills, mcps):
+        pdir = ws / "phases" / ctx.node_id
+        if ctx.node_id == "mass_model" and not regressed["done"]:
+            regressed["done"] = True
+            append_regression_ticket(
+                RegressionTicket(
+                    ticket_id="TKT-DOC",
+                    source_node="mass_model",
+                    target_node="mva",
+                    severity="low",
+                    invalidates_outputs=False,
+                    summary="Document window",
+                ),
+                ws / "REGRESSION_TICKETS.md",
+            )
+            (pdir / "REVIEW_mass_model.md").write_text(
+                f"# R\n\n- **Verdict**: {source_verdict.upper()}\n", encoding="utf-8"
+            )
+            return AgentResult(success=True, summary=f"{source_verdict} with in-place ticket")
+        if ctx.node_id == "mva":
+            mva_rev_files.extend(ctx.relevant_files)
+            mva_rev_prompts.append(ctx.task_prompt)
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            f"# R\n\n- **Verdict**: APPROVED\n{impact_line}\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="approved")
+
+    plan = OrchestratorEngine(
+        repo_root=Path(__file__).resolve().parent.parent,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
+        mcp_config=McpServersConfig(),
+        override_adapter="mock",
+        mock_handlers={"implementer": impl, "adversarial_reviewer": rev},
+    ).run(goal="g", resume=True)
+
+    assert plan is not None and plan.is_complete()
+    assert runs["mva"] == 2
+    assert any(p.name == "mva.md" and ".invalidated" in p.parts for p in mva_rev_files)
+    assert runs["eff"] == expect_eff_runs
+    if not has_eff:
+        assert runs["mass_model"] == 2 and plan.get_node("mass_model").retries == 0
+        assert len(mva_rev_prompts) == 1
+        assert "Downstream impact:" not in mva_rev_prompts[0]
+
+
+def test_p0_handoffs_deliverable_dep_review_and_research_briefs(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    _seed_dag(
+        ws,
+        [
+            DagNode(id="a", name="A", description="a", deliverables=["a.json"]),
+            DagNode(id="b", name="B", description="b", depends_on=["a"], deliverables=["b.json"]),
+        ],
+    )
+    (ws / "research_briefs").mkdir()
+    (ws / "research_briefs" / "lit_1.md").write_text("# Lit\n", encoding="utf-8")
+    seen_b_impl: list[Path] = []
+    seen_b_rev: list[Path] = []
+
+    def impl(role_prompt, ctx, skills, mcps):
+        if ctx.node_id == "b":
+            seen_b_impl.extend(ctx.relevant_files)
+        pdir = ws / "phases" / ctx.node_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / f"{ctx.node_id}.json").write_text("{}", encoding="utf-8")
+        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(
+            success=True,
+            summary="ok",
+            citations=["core §1"],
+            metadata={"tier1_confidence_override": 0.72},
+        )
+
+    def rev(role_prompt, ctx, skills, mcps):
+        if ctx.node_id == "b":
+            seen_b_rev.extend(ctx.relevant_files)
+        pdir = ws / "phases" / ctx.node_id
+        (pdir / f"REVIEW_{ctx.node_id}.md").write_text(
+            "# R\n\n- **Verdict**: APPROVED\n", encoding="utf-8"
+        )
+        return AgentResult(success=True, summary="approved")
+
+    plan = OrchestratorEngine(
+        repo_root=Path(__file__).resolve().parent.parent,
+        workspace_dir=ws,
+        harnesses_config=_mock_harnesses(),
+        thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
+        mcp_config=McpServersConfig(),
+        override_adapter="mock",
+        mock_handlers={"implementer": impl, "adversarial_reviewer": rev},
+    ).run(goal="g", resume=True)
+
+    assert plan is not None and plan.is_complete()
+    assert (ws / "phases" / "a" / "REVIEW_a.md") in seen_b_impl
+    assert (ws / "research_briefs" / "lit_1.md") in seen_b_rev

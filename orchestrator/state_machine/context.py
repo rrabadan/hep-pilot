@@ -101,6 +101,7 @@ class RunContext:
         )
 
         self.data_paths: list[str | Path] = []
+        self.approved_gates: set[str] = set()
         self._progress_callback = progress_callback
         self._progress_lock = threading.Lock()
         self._cost_lock = threading.Lock()

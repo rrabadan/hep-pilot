@@ -96,7 +96,8 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         run executes the DAG nodes. With `stop_after` ("plan" or "gather"), stop earlier
         and return None; `--resume` continues from there.
         """
-        approved_gate_set = approved_gates or set()
+        approved_gate_set = set(approved_gates or ())
+        self.ctx.approved_gates = approved_gate_set
         dag_path = self.ctx.workspace_dir / "DAG_PLAN.yaml"
         spec_path = self.ctx.workspace_dir / "METHODOLOGY_SPEC.md"
 
@@ -149,13 +150,16 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
             if not bootstrapped:
                 self._bootstrap_environment(analysis_input)
 
-            if resume and approved_gate_set:
+            if resume and self.ctx.approved_gates:
                 for node in plan.nodes:
-                    if node.id in approved_gate_set and node.status == NodeStatus.HALTED_HUMAN_GATE:
+                    if (
+                        node.id in self.ctx.approved_gates
+                        and node.status == NodeStatus.HALTED_HUMAN_GATE
+                    ):
                         node.status = NodeStatus.PENDING
                 save_dag_plan(plan, dag_path)
 
-            final_plan = self._run_dag_loop(plan, dag_path, approved_gate_set)
+            final_plan = self._run_dag_loop(plan, dag_path)
             self.ctx.emit_progress(
                 f"Run finished: complete={final_plan.is_complete()}, "
                 f"total_cost=${self.ctx.total_cost:.4f}"
@@ -207,7 +211,6 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         self,
         plan: DagPlan,
         dag_path: Path,
-        approved_gates: set[str],
     ) -> DagPlan:
         spec_path = self.ctx.workspace_dir / "METHODOLOGY_SPEC.md"
         methodology_text = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
@@ -226,7 +229,11 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 )
 
             node = ready[0]
-            if self.ctx.mode == "gated" and node.human_gate and node.id not in approved_gates:
+            if (
+                self.ctx.mode == "gated"
+                and node.human_gate
+                and node.id not in self.ctx.approved_gates
+            ):
                 node.status = NodeStatus.HALTED_HUMAN_GATE
                 save_dag_plan(plan, dag_path)
                 self.ctx.decision_logger.log(
