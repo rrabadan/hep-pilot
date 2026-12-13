@@ -298,6 +298,24 @@ class ResearchRequests(BaseModel):
     # Architect's own expectations; NOT given to scouts (keeps their queries neutral).
     architect_priors: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _validate_queries(self) -> ResearchRequests:
+        if not self.goal.strip():
+            raise ValueError("ResearchRequests.goal must be non-empty.")
+        for label, items in (
+            ("literature_queries", self.literature_queries),
+            ("code_archaeology_queries", self.code_archaeology_queries),
+        ):
+            seen: set[str] = set()
+            dups: list[str] = []
+            for item in items:
+                if item.id in seen and item.id not in dups:
+                    dups.append(item.id)
+                seen.add(item.id)
+            if dups:
+                raise ValueError(f"Duplicate id(s) in {label}: {', '.join(dups)}")
+        return self
+
 
 class ResearchRequestsError(ValueError):
     """RESEARCH_REQUESTS.yaml is not valid YAML or does not match the schema."""
@@ -325,20 +343,33 @@ def _quote_ambiguous_scalars(text: str) -> str:
     return "\n".join(out) + "\n"
 
 
-def load_research_requests(path: Path) -> ResearchRequests:
+def load_research_requests(path: Path, *, persist_repair: bool = False) -> ResearchRequests:
     """Load and validate RESEARCH_REQUESTS.yaml (repairing unquoted `: ` in free text)."""
+    if not path.is_file():
+        raise ResearchRequestsError(f"{path.name} not found at {path}")
     text = path.read_text(encoding="utf-8")
+    repaired_text: str | None = None
     try:
-        raw = yaml.safe_load(text) or {}
+        raw = yaml.safe_load(text)
     except yaml.YAMLError:
+        repaired_text = _quote_ambiguous_scalars(text)
         try:
-            raw = yaml.safe_load(_quote_ambiguous_scalars(text)) or {}
+            raw = yaml.safe_load(repaired_text)
         except yaml.YAMLError as exc:
             raise ResearchRequestsError(f"{path.name} is not valid YAML: {exc}") from exc
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ResearchRequestsError(
+            f"{path.name} must be a YAML mapping, got {type(raw).__name__}."
+        )
     try:
-        return ResearchRequests.model_validate(raw)
+        parsed = ResearchRequests.model_validate(raw)
     except ValidationError as exc:
         raise ResearchRequestsError(f"{path.name} does not match the schema: {exc}") from exc
+    if repaired_text is not None and persist_repair:
+        path.write_text(repaired_text, encoding="utf-8")
+    return parsed
 
 
 def save_research_requests(req: ResearchRequests, path: Path) -> None:

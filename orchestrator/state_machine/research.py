@@ -121,7 +121,13 @@ def plan_research(
     ctx.check_budget()
 
     req_path = ctx.workspace_dir / "RESEARCH_REQUESTS.yaml"
-    requests = load_research_requests(req_path)
+    requests = load_research_requests(req_path, persist_repair=True)
+    ctx.emit_progress(
+        f"Planning: validated RESEARCH_REQUESTS.yaml "
+        f"({len(requests.literature_queries)} lit, "
+        f"{len(requests.code_archaeology_queries)} code, "
+        f"{len(requests.data_profile_request.data_paths)} data path(s))"
+    )
     if requests.missing_sources:
         ctx.emit_progress(
             f"Planning: architect reports {len(requests.missing_sources)} missing source(s) "

@@ -48,4 +48,4 @@ The analysis may have no precedent. Treat it as new when `novel_channel: true` i
 - Archaeology queries name the file or feature to read (`target_hints`) and the `focus` area; do not ask for the whole repository.
 
 ## 6. YAML
-Always double-quote free-text values. Unquoted text containing `: ` (for example `[expert-prior: verify]`) makes the file invalid.
+Always double-quote free-text values. Unquoted text containing `: ` (for example `[expert-prior: verify]`) makes the file invalid. The orchestrator parses and schema-validates `RESEARCH_REQUESTS.yaml` immediately after the plan step, so do not run shell commands to check it.

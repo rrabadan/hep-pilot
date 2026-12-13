@@ -16,6 +16,7 @@ from orchestrator.schemas import (
     load_dag_plan,
     load_harnesses_config,
     load_mcp_servers_config,
+    load_research_requests,
     load_thresholds_config,
     parse_regression_tickets,
 )
@@ -146,6 +147,11 @@ def _check_agent_access(
 )
 @click.option("--resume", is_flag=True, help="Resume an existing DAG_PLAN.yaml in workspace.")
 @click.option(
+    "--restart-planning",
+    is_flag=True,
+    help="Archive existing Planning outputs and restart Planning from scratch.",
+)
+@click.option(
     "--approve-gate",
     "approve_gates",
     multiple=True,
@@ -195,6 +201,7 @@ def run_cmd(
     mcp_config: Path | None,
     adapter: str | None,
     resume: bool,
+    restart_planning: bool,
     approve_gates: tuple[str, ...],
     planning_only: bool,
     stop_after: str | None,
@@ -248,6 +255,7 @@ def run_cmd(
             goal=effective_goal,
             analysis_input=analysis_input,
             resume=resume,
+            restart_planning=restart_planning,
             approved_gates=set(approve_gates),
             planning_only=planning_only,
             allow_blocked=allow_blocked,
@@ -261,7 +269,7 @@ def run_cmd(
             click.echo(f"  - {blocker}", err=True)
         click.echo("Use --allow-blocked to continue anyway.", err=True)
         raise SystemExit(2) from exc
-    except ResearchRequestsError as exc:  # an invalid hand-edited RESEARCH_REQUESTS.yaml
+    except ResearchRequestsError as exc:  # RESEARCH_REQUESTS.yaml invalid (plan step or edits)
         raise click.ClickException(f"Invalid Planning input: {exc}") from exc
     except WorkspaceEnvironmentError as exc:
         raise click.ClickException(f"Analysis environment: {exc}") from exc
@@ -405,6 +413,16 @@ def validate_cmd(config_dir: Path, workspace: Path | None) -> None:
         "role_internal_subagents": role_internal_subagents,
         "guardrails": thresholds_cfg.guardrails.model_dump(),
     }
+    if workspace is not None and (workspace / "RESEARCH_REQUESTS.yaml").exists():
+        try:
+            requests = load_research_requests(workspace / "RESEARCH_REQUESTS.yaml")
+        except ResearchRequestsError as exc:
+            raise click.ClickException(f"Invalid RESEARCH_REQUESTS.yaml: {exc}") from exc
+        result["research_requests"] = {
+            "literature_queries": len(requests.literature_queries),
+            "code_archaeology_queries": len(requests.code_archaeology_queries),
+            "data_paths": len(requests.data_profile_request.data_paths),
+        }
     if workspace is not None and (workspace / "DAG_PLAN.yaml").exists():
         plan = load_dag_plan(workspace / "DAG_PLAN.yaml")
         result["dag_nodes"] = [n.id for n in plan.nodes]

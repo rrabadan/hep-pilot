@@ -101,6 +101,7 @@ class OrchestratorEngine:
         goal: str,
         analysis_input: AnalysisInput | None = None,
         resume: bool = False,
+        restart_planning: bool = False,
         approved_gates: set[str] | None = None,
         planning_only: bool = False,
         allow_blocked: bool = False,
@@ -116,6 +117,9 @@ class OrchestratorEngine:
         self.ctx.approved_gates = approved_gate_set
         dag_path = self.ctx.workspace_dir / "DAG_PLAN.yaml"
         spec_path = self.ctx.workspace_dir / "METHODOLOGY_SPEC.md"
+        self.planning.guard_can_start(
+            reuse_research=resume, restart_planning=restart_planning
+        )
 
         if analysis_input is None and resume:
             snapshot = self.ctx.workspace_dir / "ANALYSIS_INPUT.yaml"
@@ -153,6 +157,7 @@ class OrchestratorEngine:
                 analysis_input=analysis_input,
                 allow_blocked=allow_blocked,
                 reuse_research=resume,
+                restart_planning=restart_planning,
                 stop_after=stop_after,
             )
             if not finished:

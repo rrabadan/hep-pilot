@@ -32,3 +32,4 @@ Local execution through `hep-run` (inside the workspace environment) is always a
 - Never invent physics numbers or branch names not grounded in a brief or `DATA_PROFILE.md`.
 - Keep DAG nodes granular enough that upstream regressions invalidate minimal downstream work.
 - Do not spawn internal subagents; Planning gather step and multi-role orchestration are owned exclusively by `hep-pilot`.
+- You do not have a shell/Bash tool: do not attempt shell or Python commands to validate YAML or list external files. The orchestrator parses and schema-checks `RESEARCH_REQUESTS.yaml` right after the `plan` turn and fails immediately if it is invalid.

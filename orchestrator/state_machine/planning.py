@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from orchestrator.blocked import brief_is_blocked
-from orchestrator.schemas import AnalysisInput, load_research_requests
+from orchestrator.schemas import AnalysisInput, ResearchRequests, load_research_requests
 from orchestrator.state_machine.context import RunContext
 from orchestrator.state_machine.prepare import prepare, write_library_catalog
 from orchestrator.state_machine.research import (
@@ -46,6 +46,30 @@ class PlanningRunner:
         self.ctx = ctx
         self.roles = roles
 
+    def existing_artifacts(self) -> list[Path]:
+        """Return existing Planning outputs in the workspace."""
+        ws = self.ctx.workspace_dir
+        return [ws / name for name in STALE_ARTIFACTS if (ws / name).exists()]
+
+    def guard_can_start(self, *, reuse_research: bool, restart_planning: bool) -> None:
+        """Fail fast before touching workspace artifacts or running agents."""
+        if reuse_research and restart_planning:
+            raise ValueError("Cannot use --resume and --restart-planning together.")
+        if not reuse_research and not restart_planning:
+            existing = self.existing_artifacts()
+            if existing:
+                names = ", ".join(p.name for p in existing)
+                raise ValueError(
+                    f"Workspace {self.ctx.workspace_dir} already has Planning artifact(s) "
+                    f"({names}). Pass --resume to continue from them, or --restart-planning to "
+                    "archive them and start Planning over."
+                )
+
+    def _register_request_data_targets(self, requests: ResearchRequests) -> None:
+        for p in requests.data_profile_request.data_paths:
+            if not self.ctx.is_blinded_path(p):
+                self.ctx.register_data_target(p)
+
     def run(
         self,
         goal: str,
@@ -53,10 +77,13 @@ class PlanningRunner:
         analysis_input: AnalysisInput | None = None,
         allow_blocked: bool = False,
         reuse_research: bool = False,
+        restart_planning: bool = False,
         stop_after: str | None = None,
     ) -> bool:
         """Run Planning. Returns False if it stopped early at `stop_after` (plan | gather)."""
         ctx, roles = self.ctx, self.roles
+        self.guard_can_start(reuse_research=reuse_research, restart_planning=restart_planning)
+
         has_datasets = bool(analysis_input is not None and analysis_input.datasets)
         has_visible_datasets = bool(
             analysis_input is not None
@@ -103,15 +130,26 @@ class PlanningRunner:
         # Stage 1: plan step (architect plans the research)
         if resuming:
             requests = load_research_requests(req_path)  # validates hand edits before any spend
+            self._register_request_data_targets(requests)
             ctx.emit_progress(
-                "Planning: reusing existing RESEARCH_REQUESTS.yaml (skipping plan step)"
+                "Planning: reusing existing RESEARCH_REQUESTS.yaml (skipping plan step; "
+                f"{len(requests.literature_queries)} lit, "
+                f"{len(requests.code_archaeology_queries)} code, "
+                f"{len(requests.data_profile_request.data_paths)} data path(s))"
             )
         else:
             self._archive_stale_artifacts()
             requests = plan_research(ctx, roles, goal, prepare_files)
-        for p in requests.data_profile_request.data_paths:
-            if not ctx.is_blinded_path(p):
-                ctx.register_data_target(p)
+            self._register_request_data_targets(requests)
+            ctx.provenance.commit_phase(
+                node_id="planning_plan",
+                message="planning: write RESEARCH_REQUESTS.yaml",
+                artifact_paths=[*prepare_files, req_path],
+                data_paths=ctx.provenance_data_paths(include_blinded=False),
+                command=ctx.command_str,
+                status="planned",
+            )
+            ctx.emit_progress("Planning: committed RESEARCH_REQUESTS.yaml")
         if stop_after == "plan":
             ctx.emit_progress(
                 "Planning: stopped after plan step. Review/edit RESEARCH_REQUESTS.yaml, then "

@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from orchestrator.cli import main as cli_main
@@ -27,6 +28,7 @@ from orchestrator.schemas import (
     NodeStatus,
     ReferenceDocument,
     ReferenceSpec,
+    ResearchRequestsError,
     RoleHarnessConfig,
     ThresholdsConfig,
     Tier1Config,
@@ -1207,7 +1209,15 @@ def test_early_git_init_and_idempotent_init_commit(tmp_path: Path) -> None:
     log_subjects = subprocess.run(
         ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
     ).stdout.splitlines()
-    assert log_subjects == ["init: workspace manifest and environment"]
+    assert log_subjects == [
+        "planning: write RESEARCH_REQUESTS.yaml",
+        "init: workspace manifest and environment",
+    ]
+    assert subprocess.run(
+        ["git", "-C", str(ws), "ls-files", "--error-unmatch", "RESEARCH_REQUESTS.yaml"],
+        capture_output=True,
+        check=False,
+    ).returncode == 0
     git_patch = subprocess.run(
         ["git", "-C", str(ws), "log", "-p"], capture_output=True, text=True, check=True,
     ).stdout
@@ -1217,8 +1227,8 @@ def test_early_git_init_and_idempotent_init_commit(tmp_path: Path) -> None:
         json.loads(ln)
         for ln in (ws / "provenance.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert len(prov) == 1
-    assert prov[0]["node_id"] == "init" and prov[0]["status"] == "initialized"
+    assert [p["node_id"] for p in prov] == ["init", "planning_plan"]
+    assert [p["status"] for p in prov] == ["initialized", "planned"]
     assert prov[0]["orchestrator_version"] and prov[0]["harness_versions"] == {}
 
     plan = eng.run(goal="Measure g", analysis_input=manifest, resume=True, planning_only=True)
@@ -1227,7 +1237,8 @@ def test_early_git_init_and_idempotent_init_commit(tmp_path: Path) -> None:
         ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
     ).stdout.splitlines()
     assert log_after.count("init: workspace manifest and environment") == 1
-    assert any(s.startswith("planning:") for s in log_after)
+    assert log_after.count("planning: write RESEARCH_REQUESTS.yaml") == 1
+    assert any(s.startswith("planning: synthesize") for s in log_after)
     assert any(
         "harness_version: mock" in p.read_text(encoding="utf-8")
         for p in (ws / "logs").glob("*.log")
@@ -1325,3 +1336,47 @@ def test_orchestrator_and_harness_versions_provenance(
         summary="ok",
     )
     assert "harness_version: claude 2.3.4 (test)" in log_p.read_text(encoding="utf-8")
+
+
+def test_plan_step_fails_on_invalid_or_missing_research_requests(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    payload: list[str | None] = [None]
+
+    def arch_h(role_prompt, ctx, skills, mcps):
+        req_path = ws / "RESEARCH_REQUESTS.yaml"
+        if payload[0] is None:
+            if req_path.exists():
+                req_path.unlink()
+        else:
+            req_path.write_text(payload[0], encoding="utf-8")
+        return AgentResult(success=True, summary="plan")
+
+    eng = make_engine(ws, handlers={"lead_architect": arch_h})
+
+    # 1. Missing RESEARCH_REQUESTS.yaml fails with ResearchRequestsError (not FileNotFoundError)
+    with pytest.raises(ResearchRequestsError, match="not found"):
+        eng.run(goal="g", stop_after="plan")
+
+    # 2. Invalid schema (duplicate query ids) fails right after plan step without committing
+    payload[0] = (
+        "goal: g\nliterature_queries:\n"
+        "  - {id: dup, topic: t1, query: a}\n"
+        "  - {id: dup, topic: t2, query: b}\n"
+    )
+    with pytest.raises(ResearchRequestsError, match="Duplicate id"):
+        eng.run(goal="g", stop_after="plan")
+    assert subprocess.run(
+        ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
+    ).stdout.splitlines() == ["init: workspace manifest and environment"]
+
+    # 3. Repairable unquoted `: ` is persisted cleanly on disk and committed
+    payload[0] = (
+        "goal: g\nmissing_sources:\n  - description: PDG values\n"
+        "    hint: PDG Review [expert-prior: verify]\n"
+    )
+    assert eng.run(goal="g", restart_planning=True, stop_after="plan") is None
+    raw_parsed = yaml.safe_load((ws / "RESEARCH_REQUESTS.yaml").read_text(encoding="utf-8"))
+    assert raw_parsed["missing_sources"][0]["hint"] == "PDG Review [expert-prior: verify]"
+    assert subprocess.run(
+        ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
+    ).stdout.splitlines()[0] == "planning: write RESEARCH_REQUESTS.yaml"
