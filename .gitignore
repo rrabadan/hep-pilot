@@ -11,3 +11,4 @@ build/
 htmlcov/
 workspace/*
 !workspace/.gitkeep
+examples/*_local/

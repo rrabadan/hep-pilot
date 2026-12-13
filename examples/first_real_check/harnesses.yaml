@@ -1,7 +1,5 @@
-# First real check: every role runs on the `claude` CLI (no gemini needed).
-# Costs are taken from the CLI's own `total_cost_usd`; the per-1M prices are only a fallback.
-# EDIT: `add_dirs` for the code_archaeologist and reviewer must be your local checkout of the reference repo,
-# already checked out at the ref you want (agents read the working tree).
+# Template real run: Claude Code CLI (`claude`) for Planning + Implementer, Antigravity CLI (`agy`, Gemini 4 Neon) for Reviewer.
+# EDIT: replace /ABS/PATH/TO/... with your local reference repo clone and dataset directory.
 roles:
   lead_architect:
     adapter: claude_code
@@ -16,42 +14,45 @@ roles:
 
   sub_literature_scout:
     adapter: claude_code
-    model: claude-haiku-5-5
+    model: claude-sonnet-5-5
     command: claude
     allow_internal_subagents: false
     permission_mode: acceptEdits
     timeout_seconds: 600
-    input_cost_per_1m: 0.8
-    output_cost_per_1m: 4.0
+    input_cost_per_1m: 3.0
+    output_cost_per_1m: 15.0
 
   sub_code_archaeologist:
     adapter: claude_code
-    model: claude-haiku-5-5
+    model: claude-sonnet-5-5
     command: claude
     add_dirs: ["/ABS/PATH/TO/reference_repo_clone"]
     allowed_tools: ["Read", "Glob", "Grep"]
     allow_internal_subagents: false
     permission_mode: acceptEdits
     timeout_seconds: 600
-    input_cost_per_1m: 0.8
-    output_cost_per_1m: 4.0
+    input_cost_per_1m: 3.0
+    output_cost_per_1m: 15.0
 
   sub_data_profiler:
     adapter: claude_code
-    model: claude-haiku-5-5
+    model: claude-sonnet-5-5
     command: claude
-    # No compute MCP yet: let the profiler inspect data locally through the workspace env.
+    add_dirs: ["/ABS/PATH/TO/datasets"]
     allowed_tools: ["Read", "Glob", "Grep", "Bash(hep-run:*)"]
     allow_internal_subagents: false
     permission_mode: acceptEdits
     timeout_seconds: 600
-    input_cost_per_1m: 0.8
-    output_cost_per_1m: 4.0
+    input_cost_per_1m: 3.0
+    output_cost_per_1m: 15.0
 
   implementer:
     adapter: claude_code
     model: claude-sonnet-5-5
     command: claude
+    add_dirs:
+      - "/ABS/PATH/TO/reference_repo_clone"
+      - "/ABS/PATH/TO/datasets"
     allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(hep-run:*)", "Bash(hep-env:*)"]
     allow_internal_subagents: true
     permission_mode: acceptEdits
@@ -60,12 +61,29 @@ roles:
     output_cost_per_1m: 15.0
 
   adversarial_reviewer:
-    adapter: claude_code
-    model: claude-sonnet-5-5
-    command: claude
-    add_dirs: ["/ABS/PATH/TO/reference_repo_clone"]
+    # Different model family (Gemini 4 Neon via agy) from implementer (Claude Sonnet 5.5)
+    adapter: generic_cli
+    model: gemini-4-neon-high
+    command: agy
+    args_template:
+      - "--model"
+      - "{model}"
+      - "--mode"
+      - "auto"
+      - "--dangerously-skip-permissions"
+      - "--output-format"
+      - "json"
+      - "--add-dir"
+      - "{repo_root}"
+      - "--add-dir"
+      - "/ABS/PATH/TO/reference_repo_clone"
+      - "--add-dir"
+      - "/ABS/PATH/TO/datasets"
+      - "-p"
+      - "{prompt}"
+    prompt_mode: arg
+    output_format: json
     allow_internal_subagents: true
-    permission_mode: acceptEdits
     timeout_seconds: 900
-    input_cost_per_1m: 3.0
-    output_cost_per_1m: 15.0
+    input_cost_per_1m: 1.25
+    output_cost_per_1m: 10.0
