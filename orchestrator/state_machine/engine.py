@@ -26,21 +26,19 @@ from orchestrator.schemas import (
     parse_regression_tickets,
     save_dag_plan,
 )
+from orchestrator.state_machine.amendment import AmendmentHandler
 from orchestrator.state_machine.context import RunContext
-from orchestrator.state_machine.node_runner import (
-    _POST_REVIEW_HALT_VERDICTS,
-    NodeRunnerMixin,
-    _halt,
-)
+from orchestrator.state_machine.executor import POST_REVIEW_HALT_VERDICTS, Executor
+from orchestrator.state_machine.node_runner import NodeRunner
 from orchestrator.state_machine.planning import PlanningRunner
-from orchestrator.state_machine.regression import RegressionMixin
+from orchestrator.state_machine.regression import RegressionHandler
 from orchestrator.state_machine.roles import RoleRunner
 from orchestrator.telemetry import (
     DEFAULT_MAX_FULL_HASH_BYTES,
 )
 
 
-class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
+class OrchestratorEngine:
     """Deterministic control-plane state machine for HEP autonomous analyses."""
 
     def __init__(
@@ -77,6 +75,10 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         )
         self.roles = RoleRunner(self.ctx)
         self.planning = PlanningRunner(self.ctx, self.roles)
+        self.regression = RegressionHandler(self.ctx)
+        self.amendment = AmendmentHandler(self.ctx, self.roles)
+        self.executor = Executor(self.ctx, self.regression, self.amendment)
+        self.node_runner = NodeRunner(self.ctx, self.roles, self.executor)
 
     @property
     def total_cost_usd(self) -> float:
@@ -175,16 +177,16 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                     node.id in self.ctx.approved_gates
                     and node.status == NodeStatus.HALTED_HUMAN_GATE
                 ):
-                    last_entry = self._last_decision_entry(node.id)
+                    last_entry = self.node_runner.last_decision_entry(node.id)
                     last_verdict = last_entry.get("tier2_verdict") if last_entry else None
-                    if last_verdict in _POST_REVIEW_HALT_VERDICTS:
+                    if last_verdict in POST_REVIEW_HALT_VERDICTS:
                         raw_citations = last_entry.get("citations") if last_entry else None
                         ticket_ids = (
                             [str(c) for c in raw_citations if c]
                             if isinstance(raw_citations, list)
                             else []
                         )
-                        self._resume_post_review_approval(
+                        self.node_runner.resume_post_review_approval(
                             plan=plan,
                             node=node,
                             dag_path=dag_path,
@@ -295,7 +297,6 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
 
         while not plan.is_complete():
             self.ctx.check_budget()
-            methodology_text = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
             ready = plan.ready_nodes()
             if not ready:
                 halted = [n.id for n in plan.nodes if n.status == NodeStatus.HALTED_HUMAN_GATE]
@@ -313,8 +314,7 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 and node.id not in self.ctx.approved_gates
             ):
                 halt_summary = self._build_gate_halt_summary(plan, node, tickets_path)
-                _halt(
-                    self.ctx,
+                self.executor.halt(
                     plan,
                     node,
                     dag_path,
@@ -325,12 +325,11 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 )
                 return plan
 
-            self._execute_single_node(
+            self.node_runner.run_node(
                 plan=plan,
                 node=node,
                 dag_path=dag_path,
                 spec_path=spec_path,
-                methodology_text=methodology_text,
                 tickets_path=tickets_path,
             )
 
