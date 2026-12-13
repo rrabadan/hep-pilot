@@ -33,7 +33,6 @@ from orchestrator.telemetry import (
     DEFAULT_MAX_FULL_HASH_BYTES,
     DecisionLogger,
     ProvenanceLogger,
-    TelemetryManager,
     TranscriptLogger,
 )
 
@@ -98,7 +97,6 @@ class RunContext:
         self.benchmark_defect = benchmark_defect
         self.command_str = command_str
 
-        self.telemetry = TelemetryManager(self.workspace_dir)
         self.decision_logger = DecisionLogger(self.workspace_dir)
         self.provenance = GitProvenanceManager(
             self.workspace_dir,
@@ -106,9 +104,7 @@ class RunContext:
             max_full_hash_bytes=max_full_hash_bytes,
         )
         self.transcript_logger = TranscriptLogger(self.workspace_dir)
-        self.decision_gate = decision_gate or DecisionGate(
-            thresholds_config.tier1, telemetry=self.telemetry
-        )
+        self.decision_gate = decision_gate or DecisionGate(thresholds_config.tier1)
 
         self.data_paths: list[str | Path] = []
         self.blinded_data_paths: list[str | Path] = []

@@ -103,11 +103,7 @@ def ingest_references(
                 )
 
         payload = IngestRequest(documents=docs_items).model_dump(mode="json", exclude_none=True)
-        client = ctx.mcp_client or McpToolClient(
-            servers={server_name: srv},
-            telemetry=ctx.telemetry,
-            cwd=ctx.repo_root,
-        )
+        client = ctx.mcp_client or McpToolClient(servers={server_name: srv}, cwd=ctx.repo_root)
         raw_resp = client.call_tool(
             server_name,
             srv.ingest_tool or "ingest_documents",

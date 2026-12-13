@@ -18,7 +18,6 @@ import httpx
 from orchestrator.blocked import brief_is_blocked
 from orchestrator.harness_adapter import AgentResult
 from orchestrator.schemas import DagNode, GateDecision, Tier1Config
-from orchestrator.telemetry import TelemetryManager
 
 
 def _newest_mtime(path: Path) -> float | None:
@@ -359,7 +358,6 @@ class DecisionGate:
         self,
         config: Tier1Config,
         evaluator: BaseDecisionEvaluator | None = None,
-        telemetry: TelemetryManager | None = None,
     ) -> None:
         self.config = config
         if evaluator is not None:
@@ -371,7 +369,6 @@ class DecisionGate:
             )
         else:
             self.evaluator = HeuristicDecisionEvaluator()
-        self.telemetry = telemetry
 
     def route_confidence(
         self, confidence: float, *, mode: str, force_review: bool = False
@@ -420,76 +417,30 @@ class DecisionGate:
                 phase_dir, attempt_started_at=attempt_started_at
             )
             if has_blinding_violation:
-                conf = 0.0
-                decision = GateDecision.HALT_HUMAN_GATE
-                rationale = (
-                    "Blinding violation detected in current-attempt commands.jsonl; "
-                    "halting for human review."
-                )
-                findings = ["blinding_violation"]
                 duration = time.monotonic() - start
-                if self.telemetry is not None:
-                    with self.telemetry.span_chat(model=model_name, node_id=node.id) as span:
-                        self.telemetry.record_usage(
-                            span,
-                            model=model_name,
-                            operation="chat",
-                            input_tokens=0,
-                            output_tokens=0,
-                            duration_seconds=duration,
-                            extra_attributes={
-                                "hep.tier1.confidence": conf,
-                                "hep.tier1.decision": decision.value,
-                            },
-                        )
                 return Tier1Evaluation(
-                    confidence=conf,
-                    decision=decision,
-                    rationale=rationale,
-                    findings=findings,
+                    confidence=0.0,
+                    decision=GateDecision.HALT_HUMAN_GATE,
+                    rationale=(
+                        "Blinding violation detected in current-attempt commands.jsonl; "
+                        "halting for human review."
+                    ),
+                    findings=["blinding_violation"],
                     model=model_name,
                     duration_seconds=duration,
                 )
 
-        if self.telemetry is not None:
-            with self.telemetry.span_chat(model=model_name, node_id=node.id) as span:
-                conf, rationale, findings, in_tok, out_tok = self.evaluator.score(
-                    node=node,
-                    agent_result=agent_result,
-                    phase_dir=phase_dir,
-                    methodology_excerpt=methodology_excerpt,
-                    plot_paths=plots,
-                    attempt_started_at=attempt_started_at,
-                    enforce_deliverable_freshness=enforce_deliverable_freshness,
-                )
-                duration = time.monotonic() - start
-                decision = self.route_confidence(
-                    conf, mode=mode, force_review=force_tier2_review
-                )
-                self.telemetry.record_usage(
-                    span,
-                    model=model_name,
-                    operation="chat",
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    duration_seconds=duration,
-                    extra_attributes={
-                        "hep.tier1.confidence": conf,
-                        "hep.tier1.decision": decision.value,
-                    },
-                )
-        else:
-            conf, rationale, findings, in_tok, out_tok = self.evaluator.score(
-                node=node,
-                agent_result=agent_result,
-                phase_dir=phase_dir,
-                methodology_excerpt=methodology_excerpt,
-                plot_paths=plots,
-                attempt_started_at=attempt_started_at,
-                enforce_deliverable_freshness=enforce_deliverable_freshness,
-            )
-            duration = time.monotonic() - start
-            decision = self.route_confidence(conf, mode=mode, force_review=force_tier2_review)
+        conf, rationale, findings, in_tok, out_tok = self.evaluator.score(
+            node=node,
+            agent_result=agent_result,
+            phase_dir=phase_dir,
+            methodology_excerpt=methodology_excerpt,
+            plot_paths=plots,
+            attempt_started_at=attempt_started_at,
+            enforce_deliverable_freshness=enforce_deliverable_freshness,
+        )
+        duration = time.monotonic() - start
+        decision = self.route_confidence(conf, mode=mode, force_review=force_tier2_review)
 
         return Tier1Evaluation(
             confidence=conf,

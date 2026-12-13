@@ -127,87 +127,84 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
             and any((not ds.blinded) or ds.blinded_view for ds in analysis_input.datasets)
         )
         bootstrapped = False
-        try:
-            if not planning_only or has_datasets:  # fail before Planning spends money
-                self._check_environment_tool(analysis_input)
-            if not (resume and dag_path.exists() and spec_path.exists()):
-                self.ctx.emit_progress(
-                    f"Planning: starting (mode={self.ctx.mode}, workspace={self.ctx.workspace_dir})"
-                )
-                if has_datasets:
-                    self._bootstrap_environment(analysis_input)
-                    bootstrapped = True
-                finished = self.planning.run(
-                    goal,
-                    analysis_input=analysis_input,
-                    allow_blocked=allow_blocked,
-                    reuse_research=resume,
-                    stop_after=stop_after,
-                )
-                if not finished:
-                    return None
-                plan = load_dag_plan(dag_path)
-            else:
-                if stop_after:  # Planning is skipped, so there is nothing to stop after
-                    self.ctx.emit_progress(
-                        f"Planning is already complete (DAG_PLAN.yaml exists); stopping before "
-                        f"DAG execution because --stop-after {stop_after} was given."
-                    )
-                    return None
-                plan = load_dag_plan(dag_path)
-                self._register_data_targets(analysis_input)
-                approved_count = sum(1 for n in plan.nodes if n.status == NodeStatus.APPROVED)
-                self.ctx.emit_progress(
-                    f"Resuming DAG '{plan.analysis_name}' "
-                    f"({approved_count}/{len(plan.nodes)} nodes approved)"
-                )
-
-            if planning_only:
-                self.ctx.emit_progress(
-                    f"Planning complete ({len(plan.nodes)} nodes planned); stopping before DAG "
-                    f"execution. Review the workspace, then re-run with --resume."
-                )
-                return plan
-
-            if not bootstrapped:
-                self._bootstrap_environment(analysis_input)
-
-            if resume and self.ctx.approved_gates:
-                tickets_path = self.ctx.workspace_dir / "REGRESSION_TICKETS.md"
-                for node in list(plan.nodes):
-                    if (
-                        node.id in self.ctx.approved_gates
-                        and node.status == NodeStatus.HALTED_HUMAN_GATE
-                    ):
-                        last_entry = self._last_decision_entry(node.id)
-                        last_verdict = last_entry.get("tier2_verdict") if last_entry else None
-                        if last_verdict in _POST_REVIEW_HALT_VERDICTS:
-                            raw_citations = last_entry.get("citations") if last_entry else None
-                            ticket_ids = (
-                                [str(c) for c in raw_citations if c]
-                                if isinstance(raw_citations, list)
-                                else []
-                            )
-                            self._resume_post_review_approval(
-                                plan=plan,
-                                node=node,
-                                dag_path=dag_path,
-                                spec_path=spec_path,
-                                tickets_path=tickets_path,
-                                ticket_ids=ticket_ids,
-                            )
-                        else:
-                            node.status = NodeStatus.PENDING
-                            save_dag_plan(plan, dag_path)
-
-            final_plan = self._run_dag_loop(plan, dag_path)
+        if not planning_only or has_datasets:  # fail before Planning spends money
+            self._check_environment_tool(analysis_input)
+        if not (resume and dag_path.exists() and spec_path.exists()):
             self.ctx.emit_progress(
-                f"Run finished: complete={final_plan.is_complete()}, "
-                f"total_cost=${self.ctx.total_cost:.4f}"
+                f"Planning: starting (mode={self.ctx.mode}, workspace={self.ctx.workspace_dir})"
             )
-            return final_plan
-        finally:
-            self.ctx.telemetry.shutdown()
+            if has_datasets:
+                self._bootstrap_environment(analysis_input)
+                bootstrapped = True
+            finished = self.planning.run(
+                goal,
+                analysis_input=analysis_input,
+                allow_blocked=allow_blocked,
+                reuse_research=resume,
+                stop_after=stop_after,
+            )
+            if not finished:
+                return None
+            plan = load_dag_plan(dag_path)
+        else:
+            if stop_after:  # Planning is skipped, so there is nothing to stop after
+                self.ctx.emit_progress(
+                    f"Planning is already complete (DAG_PLAN.yaml exists); stopping before "
+                    f"DAG execution because --stop-after {stop_after} was given."
+                )
+                return None
+            plan = load_dag_plan(dag_path)
+            self._register_data_targets(analysis_input)
+            approved_count = sum(1 for n in plan.nodes if n.status == NodeStatus.APPROVED)
+            self.ctx.emit_progress(
+                f"Resuming DAG '{plan.analysis_name}' "
+                f"({approved_count}/{len(plan.nodes)} nodes approved)"
+            )
+
+        if planning_only:
+            self.ctx.emit_progress(
+                f"Planning complete ({len(plan.nodes)} nodes planned); stopping before DAG "
+                f"execution. Review the workspace, then re-run with --resume."
+            )
+            return plan
+
+        if not bootstrapped:
+            self._bootstrap_environment(analysis_input)
+
+        if resume and self.ctx.approved_gates:
+            tickets_path = self.ctx.workspace_dir / "REGRESSION_TICKETS.md"
+            for node in list(plan.nodes):
+                if (
+                    node.id in self.ctx.approved_gates
+                    and node.status == NodeStatus.HALTED_HUMAN_GATE
+                ):
+                    last_entry = self._last_decision_entry(node.id)
+                    last_verdict = last_entry.get("tier2_verdict") if last_entry else None
+                    if last_verdict in _POST_REVIEW_HALT_VERDICTS:
+                        raw_citations = last_entry.get("citations") if last_entry else None
+                        ticket_ids = (
+                            [str(c) for c in raw_citations if c]
+                            if isinstance(raw_citations, list)
+                            else []
+                        )
+                        self._resume_post_review_approval(
+                            plan=plan,
+                            node=node,
+                            dag_path=dag_path,
+                            spec_path=spec_path,
+                            tickets_path=tickets_path,
+                            ticket_ids=ticket_ids,
+                        )
+                    else:
+                        node.status = NodeStatus.PENDING
+                        save_dag_plan(plan, dag_path)
+
+        final_plan = self._run_dag_loop(plan, dag_path)
+        self.ctx.emit_progress(
+            f"Run finished: complete={final_plan.is_complete()}, "
+            f"total_cost=${self.ctx.total_cost:.4f}"
+        )
+        return final_plan
 
     def _check_environment_tool(self, analysis_input: AnalysisInput | None) -> None:
         """Fail early if the configured environment manager (pixi or uv) is not installed."""

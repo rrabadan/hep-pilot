@@ -145,62 +145,43 @@ class RoleRunner:
 
         self.ctx.emit_progress(f"[{ctx.node_id}] -> {role_name} ({adapter_name}/{model}) started")
 
-        with self.ctx.telemetry.span_invoke_agent(
-            agent_role=role_name,
-            model=model,
-            node_id=ctx.node_id,
-        ) as span:
-            try:
-                res = adapter.run_agent(role_prompt, ctx, skills, mcps)
-            except Exception as exc:
-                rel_log = self._write_transcript(
-                    node_id=ctx.node_id,
-                    role_name=role_name,
-                    adapter_name=adapter_name,
-                    model=model,
-                    success=False,
-                    summary=f"Unhandled {exc.__class__.__name__}: {exc}",
-                    error=f"{exc.__class__.__name__}: {exc}",
-                    metadata={"exception_type": exc.__class__.__name__},
-                )
-                detail = truncate_inline(str(exc))
-                self.ctx.emit_progress(
-                    f"[{ctx.node_id}] <- {role_name} ERROR "
-                    f"({exc.__class__.__name__}: {detail}) [log: {rel_log}]"
-                )
-                raise
-
+        try:
+            res = adapter.run_agent(role_prompt, ctx, skills, mcps)
+        except Exception as exc:
             rel_log = self._write_transcript(
                 node_id=ctx.node_id,
                 role_name=role_name,
                 adapter_name=adapter_name,
                 model=model,
-                success=res.success,
-                summary=res.summary,
-                raw_output=res.raw_output,
-                raw_stderr=res.raw_stderr,
-                error=res.error,
-                input_tokens=res.input_tokens,
-                output_tokens=res.output_tokens,
-                cost_usd=res.cost_usd,
-                duration_seconds=res.duration_seconds,
-                metadata=res.metadata,
+                success=False,
+                summary=f"Unhandled {exc.__class__.__name__}: {exc}",
+                error=f"{exc.__class__.__name__}: {exc}",
+                metadata={"exception_type": exc.__class__.__name__},
             )
-            res.metadata.setdefault("transcript_path", rel_log)
+            detail = truncate_inline(str(exc))
+            self.ctx.emit_progress(
+                f"[{ctx.node_id}] <- {role_name} ERROR "
+                f"({exc.__class__.__name__}: {detail}) [log: {rel_log}]"
+            )
+            raise
 
-            self.ctx.telemetry.record_usage(
-                span,
-                model=model,
-                operation="invoke_agent",
-                input_tokens=res.input_tokens,
-                output_tokens=res.output_tokens,
-                duration_seconds=res.duration_seconds,
-                extra_attributes={
-                    "hep.agent.success": res.success,
-                    "hep.agent.cost_usd": res.cost_usd,
-                    "hep.agent.transcript": rel_log,
-                },
-            )
+        rel_log = self._write_transcript(
+            node_id=ctx.node_id,
+            role_name=role_name,
+            adapter_name=adapter_name,
+            model=model,
+            success=res.success,
+            summary=res.summary,
+            raw_output=res.raw_output,
+            raw_stderr=res.raw_stderr,
+            error=res.error,
+            input_tokens=res.input_tokens,
+            output_tokens=res.output_tokens,
+            cost_usd=res.cost_usd,
+            duration_seconds=res.duration_seconds,
+            metadata=res.metadata,
+        )
+        res.metadata.setdefault("transcript_path", rel_log)
 
         running_total = self.ctx.add_cost(res.cost_usd)
 

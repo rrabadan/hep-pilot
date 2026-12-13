@@ -119,9 +119,7 @@ def write_library_catalog(
     if found is None or (ctx.mcp_client is None and ctx.override_adapter == "mock"):
         return None, set()
     server_name, srv = found
-    client = ctx.mcp_client or McpToolClient(
-        servers={server_name: srv}, telemetry=ctx.telemetry, cwd=ctx.repo_root
-    )
+    client = ctx.mcp_client or McpToolClient(servers={server_name: srv}, cwd=ctx.repo_root)
     try:
         raw = client.call_tool(server_name, "list_documents", {}, node_id="planning_catalog")
     except Exception as exc:  # the catalog is advisory; never fail Planning over it
