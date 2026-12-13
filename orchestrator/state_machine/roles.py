@@ -36,7 +36,7 @@ ROLE_CAPABILITIES: dict[str, dict[str, Any]] = {
     "sub_data_profiler": {
         "categories": ["compute"],
         "max_access": "read_only",
-        "skills": ["final-report"],
+        "skills": ["data-profiling", "final-report"],
     },
     "implementer": {
         "categories": ["compute"],

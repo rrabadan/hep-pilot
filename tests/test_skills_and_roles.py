@@ -30,6 +30,7 @@ def test_all_roles_and_skills_present_and_valid() -> None:
         assert p.is_file() and p.stat().st_size > 50, f"Role prompt missing/empty: {p}"
 
     expected_skills = [
+        "data-profiling",
         "literature-synthesis",
         "repo-reverse-engineer",
         "hep-stat-validation",

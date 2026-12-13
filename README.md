@@ -108,7 +108,7 @@ environment:
 | `lead_architect` | None (delegates) | `research-planning`, `analysis-strategy` | `RESEARCH_REQUESTS.yaml`, `METHODOLOGY_SPEC.md`, `DAG_PLAN.yaml` (plus `amend`) |
 | `sub_literature_scout` | `knowledgebase` (`read_only`) | `literature-synthesis` | `research_briefs/lit_<id>.md` |
 | `sub_code_archaeologist` | `code_archaeology` (`read_only`) | `repo-reverse-engineer` | `research_briefs/rea_<id>.md` |
-| `sub_data_profiler` | `compute` (`read_only`) | — | `DATA_PROFILE.md` |
+| `sub_data_profiler` | `compute` (`read_only`) | `data-profiling` | `DATA_PROFILE.md` |
 | `implementer` | `compute` (`read_write`) | `hep-stat-validation` | Analysis scripts/outputs in `phases/<node>/` and `src/` via `hep-run` |
 | `adversarial_reviewer` | `knowledgebase` + `code_archaeology` (`read_only`) | `plot-inspection` | `phases/<node>/REVIEW_<node>.md` + `REGRESSION_TICKETS.md` |
 
