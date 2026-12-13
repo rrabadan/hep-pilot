@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import importlib.metadata
+import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from orchestrator.environment import ENV_GIT_EXCLUDES, lock_hash_for
 from orchestrator.schemas import (
+    HarnessesConfig,
     ProvenanceEntry,
 )
 from orchestrator.telemetry import (
@@ -52,6 +55,75 @@ DEFAULT_WORKSPACE_GITIGNORE = "\n".join(
 )
 
 
+def resolve_orchestrator_version(repo_root: Path | None = None) -> str:
+    """Return `<40-char-sha>` (with `-dirty` if modified), package version, or `'unknown'`."""
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if head.returncode == 0 and head.stdout.strip():
+            sha = head.stdout.strip()
+            status = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if status.returncode == 0 and status.stdout.strip():
+                return f"{sha}-dirty"
+            return sha
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        return importlib.metadata.version("hep-pilot")
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def probe_cli_version(command: str, *, timeout_seconds: float = 5.0) -> str:
+    """Return the first non-empty line of `<command> --version`, or `'unknown'`."""
+    if not command or shutil.which(command) is None:
+        return "unknown"
+    try:
+        proc = subprocess.run(
+            [command, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    for stream in (proc.stdout, proc.stderr):
+        for line in (stream or "").splitlines():
+            cleaned = line.strip()
+            if cleaned:
+                return cleaned
+    return "unknown"
+
+
+def resolve_harness_versions(
+    harnesses_config: HarnessesConfig, override_adapter: str | None = None
+) -> dict[str, str]:
+    """Probe `--version` once per unique non-mock CLI command configured across roles."""
+    if override_adapter == "mock":
+        return {}
+    commands = sorted(
+        {
+            role_cfg.command
+            for role_cfg in harnesses_config.roles.values()
+            if (override_adapter or role_cfg.adapter) != "mock" and role_cfg.command
+        }
+    )
+    return {cmd: probe_cli_version(cmd) for cmd in commands}
+
+
 class GitProvenanceManager:
     """Manages per-analysis git repository commits and provenance.jsonl records."""
 
@@ -61,12 +133,61 @@ class GitProvenanceManager:
         logger: ProvenanceLogger,
         *,
         max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES,
+        repo_root: Path | None = None,
+        harness_versions: Mapping[str, str] | Callable[[], dict[str, str]] | None = None,
     ) -> None:
         self.workspace_dir = workspace_dir
         self.logger = logger
         self.max_full_hash_bytes = max_full_hash_bytes
+        self._repo_root = repo_root
+        self._harness_versions_src = harness_versions
+        self._orchestrator_version: str | None = None
         self._cached_data_key: tuple[str, ...] | None = None
         self._cached_data_hashes: dict[str, str] = {}
+
+    def _get_orchestrator_version(self) -> str:
+        if self._orchestrator_version is None:
+            self._orchestrator_version = resolve_orchestrator_version(self._repo_root)
+        return self._orchestrator_version
+
+    def _get_harness_versions(self) -> dict[str, str]:
+        if callable(self._harness_versions_src):
+            return dict(self._harness_versions_src())
+        if self._harness_versions_src is not None:
+            return dict(self._harness_versions_src)
+        return {}
+
+    def has_head(self) -> bool:
+        """True iff the workspace git repository already has an initial HEAD commit."""
+        if not (self.workspace_dir / ".git").exists():
+            return False
+        head = subprocess.run(
+            ["git", "-C", str(self.workspace_dir), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return head.returncode == 0
+
+    def commit_init(
+        self,
+        *,
+        artifact_paths: list[Path],
+        data_paths: Sequence[str | Path] | None,
+        command: str,
+    ) -> str | None:
+        """Create an idempotent baseline `init` commit when HEAD does not yet exist."""
+        self.ensure_repo()
+        if self.has_head():
+            return None
+        return self.commit_phase(
+            node_id="init",
+            message="init: workspace manifest and environment",
+            artifact_paths=artifact_paths,
+            data_paths=data_paths,
+            command=command,
+            status="initialized",
+        )
 
     def invalidate_data_cache(self) -> None:
         """Clear cached dataset provenance fingerprints."""
@@ -178,6 +299,8 @@ class GitProvenanceManager:
                 max_full_hash_bytes=self.max_full_hash_bytes,
             ),
             env_lock_hash=lock_hash_for(self.workspace_dir),
+            orchestrator_version=self._get_orchestrator_version(),
+            harness_versions=self._get_harness_versions(),
             command=command,
             status=status,
         )

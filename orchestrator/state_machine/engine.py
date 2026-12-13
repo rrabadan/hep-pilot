@@ -139,6 +139,7 @@ class OrchestratorEngine:
         bootstrapped = False
         if not planning_only or has_datasets:  # fail before Planning spends money
             self._check_environment_tool(analysis_input)
+        self.ctx.provenance.ensure_repo()
         if not (resume and dag_path.exists() and spec_path.exists()):
             self.ctx.emit_progress(
                 f"Planning: starting (mode={self.ctx.mode}, workspace={self.ctx.workspace_dir})"

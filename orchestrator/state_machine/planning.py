@@ -86,6 +86,16 @@ class PlanningRunner:
             prepare_files, repo_states = prepare(ctx, analysis_input, catalog_names)
         if catalog is not None:
             prepare_files.append(catalog)
+        env_files = [
+            ctx.workspace_dir / name
+            for name in ("pixi.toml", "pixi.lock", "pyproject.toml", "uv.lock")
+            if (ctx.workspace_dir / name).is_file()
+        ]
+        ctx.provenance.commit_init(
+            artifact_paths=[*prepare_files, *env_files],
+            data_paths=ctx.provenance_data_paths(include_blinded=False),
+            command=ctx.command_str,
+        )
 
         req_path = ctx.workspace_dir / "RESEARCH_REQUESTS.yaml"
         resuming = reuse_research and req_path.exists()

@@ -16,6 +16,7 @@ def test_transcript_logger_writes_structured_unique_logs(tmp_path: Path) -> None
         role_name="sub_literature_scout",
         adapter_name="claude_code",
         model="claude-sonnet-4",
+        harness_version="claude 2.1.0",
         success=False,
         summary="Failed with timeout",
         raw_output="partial stdout\nline 2",
@@ -35,6 +36,7 @@ def test_transcript_logger_writes_structured_unique_logs(tmp_path: Path) -> None
     assert "=== HEP-PILOT AGENT TRANSCRIPT ===" in content
     assert "node_id: phase 0/sub task" in content
     assert "role: sub_literature_scout" in content
+    assert "harness_version: claude 2.1.0" in content
     assert "success: false" in content
     assert "error: TimeoutExpired" in content
     assert '"timed_out": true' in content
