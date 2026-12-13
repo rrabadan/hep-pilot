@@ -127,6 +127,24 @@ def test_regression_tickets_parse_append_and_resolve(tmp_path: Path) -> None:
     assert resolved == ["REG-001"]
     assert parse_regression_tickets(tickets_path)[0].status == "resolved"
 
+    cases = [("T1", True, True), ("T2", False, False), ("T3", None, True)]
+    for tid, flag, _ in cases:
+        append_regression_ticket(
+            RegressionTicket(
+                ticket_id=tid,
+                source_node="c",
+                target_node="a",
+                invalidates_outputs=flag,
+                summary="s",
+                requested_fix="f",
+            ),
+            tickets_path,
+        )
+    by_id = {t.ticket_id: t for t in parse_regression_tickets(tickets_path)}
+    for tid, flag, expected_eff in cases:
+        assert by_id[tid].invalidates_outputs is flag
+        assert by_id[tid].effective_invalidates_outputs() is expected_eff
+
 
 def test_jsonl_append_logs(tmp_path: Path) -> None:
     dlog = tmp_path / "DECISION_LOG.jsonl"

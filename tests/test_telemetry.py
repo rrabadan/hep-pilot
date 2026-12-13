@@ -1,30 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from orchestrator.schemas import DecisionLogEntry, ProvenanceEntry
 from orchestrator.telemetry import (
-    DecisionLogger,
-    ProvenanceLogger,
     TranscriptLogger,
     hash_paths,
     sha256_file,
 )
-
-
-def test_jsonl_decision_and_provenance_loggers(tmp_path: Path) -> None:
-    dlog = DecisionLogger(tmp_path)
-    plog = ProvenanceLogger(tmp_path)
-    dlog.log(DecisionLogEntry(node_id="n1", agent_role="implementer", proposal="test"))
-    plog.log(
-        ProvenanceEntry(
-            node_id="n1",
-            git_commit="0123456",
-            command="hep-pilot run",
-            status="approved",
-        )
-    )
-    assert (tmp_path / "DECISION_LOG.jsonl").exists()
-    assert (tmp_path / "provenance.jsonl").exists()
 
 
 def test_transcript_logger_writes_structured_unique_logs(tmp_path: Path) -> None:
