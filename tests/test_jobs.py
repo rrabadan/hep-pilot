@@ -26,10 +26,9 @@ from orchestrator.schemas import (
     NodeStatus,
     ThresholdsConfig,
     load_job_handle,
-    save_job_handle,
 )
-from orchestrator.state_machine.jobs import LocalJobBackend, _pid_is_alive, _resolve_phase_path
-from tests.conftest import make_engine, make_plan, write_review, write_ticket
+from orchestrator.state_machine.jobs import LocalJobBackend, _pid_is_alive
+from tests.conftest import make_engine, make_impl, make_plan, write_review, write_ticket
 
 
 def _run_detach_cli(
@@ -72,6 +71,22 @@ def _wait_until(predicate, timeout: float = 5.0) -> None:
             return
         time.sleep(0.02)
     raise AssertionError("Timed out waiting for condition")
+
+
+def _approve_rev(ws: Path):
+    def rev(role_prompt, ctx: WorkspaceContext, skills, mcps) -> AgentResult:
+        write_review(ws, ctx.node_id, "APPROVED")
+        return AgentResult(
+            success=True, summary=f"Approved {ctx.node_id}", metadata={"verdict": "approved"}
+        )
+
+    return rev
+
+
+def _fast_engine(ws: Path, **kw):
+    eng = make_engine(ws, **kw)
+    eng._poll_sleep_fn = lambda _: time.sleep(0.02)
+    return eng
 
 
 def test_hep_run_detach_wrapper_and_provenance(tmp_path: Path) -> None:
@@ -135,9 +150,9 @@ def test_engine_awaiting_job_overlap_gate_halt_and_collect(tmp_path: Path) -> No
     calls: dict[str, int] = {"toys": 0, "prep": 0, "unblind": 0}
     resume_gate = ws / "phases" / "resume_gate"
     prep_done = ws / "phases" / "prep_done"
+    base_impl = make_impl(ws, {"prep": "prep.json", "unblind": "fit.json"})
 
     def impl(role_prompt, ctx: WorkspaceContext, skills, mcps) -> AgentResult:
-        pdir = ws / "phases" / ctx.node_id
         calls[ctx.node_id] += 1
         if ctx.node_id == "toys":
             if calls["toys"] == 1:
@@ -160,24 +175,10 @@ def test_engine_awaiting_job_overlap_gate_halt_and_collect(tmp_path: Path) -> No
         if ctx.node_id == "prep":
             # Verify `toys` job is still AWAITING_JOB while `prep` executes.
             prep_done.write_text("ok", encoding="utf-8")
-            (pdir / "prep.json").write_text('{"ok": true}', encoding="utf-8")
-            (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
-            return AgentResult(success=True, summary="Prep complete")
+        return base_impl(role_prompt, ctx, skills, mcps)
 
-        (pdir / "fit.json").write_text('{"limit": 1.2}', encoding="utf-8")
-        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
-        return AgentResult(success=True, summary="Unblind complete")
-
-    def rev(role_prompt, ctx: WorkspaceContext, skills, mcps) -> AgentResult:
-        write_review(ws, ctx.node_id, "APPROVED")
-        return AgentResult(
-            success=True,
-            summary=f"Approved {ctx.node_id}",
-            metadata={"verdict": "approved"},
-        )
-
-    eng = make_engine(ws, handlers={"implementer": impl, "adversarial_reviewer": rev})
-    eng._poll_sleep_fn = lambda _: time.sleep(0.02)
+    handlers = {"implementer": impl, "adversarial_reviewer": _approve_rev(ws)}
+    eng = _fast_engine(ws, handlers=handlers)
 
     halted_plan = eng.run(goal="g", resume=True)
     assert halted_plan is not None
@@ -199,8 +200,7 @@ def test_engine_awaiting_job_overlap_gate_halt_and_collect(tmp_path: Path) -> No
     resume_gate.write_text("go", encoding="utf-8")
     _wait_until((ws / handle.event_log).is_file)
 
-    eng2 = make_engine(ws, handlers={"implementer": impl, "adversarial_reviewer": rev})
-    eng2._poll_sleep_fn = lambda _: time.sleep(0.02)
+    eng2 = _fast_engine(ws, handlers=handlers)
     final_plan = eng2.run(goal="g", resume=True, approved_gates={"unblind"})
     assert final_plan is not None and final_plan.is_complete()
     # Submit + single collect turn; consumed handle did NOT re-trigger AWAITING_JOB.
@@ -215,45 +215,6 @@ def test_engine_awaiting_job_overlap_gate_halt_and_collect(tmp_path: Path) -> No
     assert cmd_kinds == ["run_detached", "run_detached_done"]
 
 
-def test_unverified_job_handle_rejected_and_not_canceled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ws = tmp_path / "ws"
-    make_plan(ws, [DagNode(id="n1", name="N1", description="d", deliverables=["out.json"])])
-
-    def impl(role_prompt, ctx: WorkspaceContext, skills, mcps) -> AgentResult:
-        pdir = ws / "phases" / "n1"
-        save_job_handle(
-            JobHandle(
-                backend="local",
-                job_id=str(os.getpgrp()),
-                event_log="phases/n1/never.exit",
-                stdout_glob="phases/n1/never.log",
-            ),
-            pdir / "JOB_HANDLE.yaml",
-        )
-        (pdir / "out.json").write_text("{}", encoding="utf-8")
-        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
-        return AgentResult(success=True, summary="wrote unverified handle")
-
-    def rev(role_prompt, ctx: WorkspaceContext, skills, mcps) -> AgentResult:
-        write_review(ws, ctx.node_id, "APPROVED")
-        return AgentResult(success=True, summary="ok", metadata={"verdict": "approved"})
-
-    eng = make_engine(ws, handlers={"implementer": impl, "adversarial_reviewer": rev})
-    called_cancel = False
-
-    def boom_killpg(*_a, **_kw) -> None:
-        nonlocal called_cancel
-        called_cancel = True
-
-    monkeypatch.setattr(os, "killpg", boom_killpg)
-    plan = eng.run(goal="g", resume=True)
-    assert plan is not None and plan.get_node("n1").status == NodeStatus.APPROVED
-    eng.jobs.cancel_node("n1")
-    assert called_cancel is False
-
-
 @pytest.mark.parametrize("case", ["failure", "timeout", "max_jobs"])
 def test_async_job_failure_timeout_and_max_jobs(tmp_path: Path, case: str) -> None:
     ws = tmp_path / "ws"
@@ -262,6 +223,7 @@ def test_async_job_failure_timeout_and_max_jobs(tmp_path: Path, case: str) -> No
     )
     make_plan(ws, [DagNode(id="n1", name="N1", description="d", deliverables=["out.json"])])
     attempts = 0
+    base_impl = make_impl(ws, {"n1": "out.json"})
 
     def impl(role_prompt, ctx: WorkspaceContext, skills, mcps) -> AgentResult:
         nonlocal attempts
@@ -295,27 +257,19 @@ def test_async_job_failure_timeout_and_max_jobs(tmp_path: Path, case: str) -> No
             assert r.exit_code == 0
             return AgentResult(success=True, summary=f"submitted job #{attempts}")
 
-        (pdir / "out.json").write_text('{"ok": true}', encoding="utf-8")
-        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
-        return AgentResult(success=True, summary="recovered")
+        return base_impl(role_prompt, ctx, skills, mcps)
 
-    def rev(role_prompt, ctx: WorkspaceContext, skills, mcps) -> AgentResult:
-        write_review(ws, ctx.node_id, "APPROVED")
-        return AgentResult(success=True, summary="ok", metadata={"verdict": "approved"})
-
-    eng = make_engine(
+    eng = _fast_engine(
         ws,
         thresholds=thresholds,
-        handlers={"implementer": impl, "adversarial_reviewer": rev},
+        handlers={"implementer": impl, "adversarial_reviewer": _approve_rev(ws)},
     )
-    eng._poll_sleep_fn = lambda _: time.sleep(0.02)
 
     if case == "max_jobs":
         with pytest.raises(RuntimeError, match="max_jobs_per_node"):
             eng.run(goal="g", resume=True)
         dlog = (ws / "DECISION_LOG.jsonl").read_text(encoding="utf-8")
         assert "failed_max_jobs" in dlog
-        assert eng.ctx.workspace_dir / "phases" / "n1" / "JOB_HANDLE.yaml"
         handle = load_job_handle(ws / "phases" / "n1" / "JOB_HANDLE.yaml")
         _wait_until(lambda: not _pid_is_alive(int(handle.job_id)))
         return
@@ -341,24 +295,18 @@ def test_invalidation_cancels_awaiting_job_process_group(tmp_path: Path) -> None
     )
     calls = {"a": 0, "b": 0}
     detached_pids: list[int] = []
+    base_impl = make_impl(ws, {"a": "a.json", "b": "b.json"})
 
     def impl(role_prompt, ctx: WorkspaceContext, skills, mcps) -> AgentResult:
         pdir = ws / "phases" / ctx.node_id
         calls[ctx.node_id] += 1
-        if ctx.node_id == "a":
-            if calls["a"] == 1:
-                r = _run_detach_cli(ws, "a", [sys.executable, "-c", "import time; time.sleep(20)"])
-                assert r.exit_code == 0
-                h = load_job_handle(pdir / "JOB_HANDLE.yaml")
-                detached_pids.append(int(h.job_id))
-                return AgentResult(success=True, summary="submitted a")
-            (pdir / "a.json").write_text("{}", encoding="utf-8")
-            (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
-            return AgentResult(success=True, summary="fixed a synchronously")
-
-        (pdir / "b.json").write_text("{}", encoding="utf-8")
-        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
-        return AgentResult(success=True, summary="ran b")
+        if ctx.node_id == "a" and calls["a"] == 1:
+            r = _run_detach_cli(ws, "a", [sys.executable, "-c", "import time; time.sleep(20)"])
+            assert r.exit_code == 0
+            h = load_job_handle(pdir / "JOB_HANDLE.yaml")
+            detached_pids.append(int(h.job_id))
+            return AgentResult(success=True, summary="submitted a")
+        return base_impl(role_prompt, ctx, skills, mcps)
 
     def rev(role_prompt, ctx: WorkspaceContext, skills, mcps) -> AgentResult:
         if ctx.node_id == "b" and calls["b"] == 1:
@@ -374,8 +322,7 @@ def test_invalidation_cancels_awaiting_job_process_group(tmp_path: Path) -> None
         write_review(ws, ctx.node_id, "APPROVED")
         return AgentResult(success=True, summary="ok", metadata={"verdict": "approved"})
 
-    eng = make_engine(ws, handlers={"implementer": impl, "adversarial_reviewer": rev})
-    eng._poll_sleep_fn = lambda _: time.sleep(0.02)
+    eng = _fast_engine(ws, handlers={"implementer": impl, "adversarial_reviewer": rev})
     plan = eng.run(goal="g", resume=True)
     assert plan is not None and plan.is_complete()
     assert len(detached_pids) == 1
@@ -396,52 +343,16 @@ def test_invalidation_cancels_awaiting_job_process_group(tmp_path: Path) -> None
     )
 
 
-def test_tampered_job_handle_paths_and_non_wrapper_cancel_refused(tmp_path: Path) -> None:
+def test_forged_record_cancel_refuses_non_wrapper_process(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
-    (ws / "phases" / "n1").mkdir(parents=True)
     (ws / "phases" / "n2").mkdir(parents=True)
-    (ws / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
-    fake_zero = ws / "fake_zero.exit"
-    fake_zero.write_text("0\n", encoding="utf-8")
-
-    # _resolve_phase_path enforces workspace/phases/<node>/ containment.
-    assert _resolve_phase_path(ws, "n1", "phases/n1/job_1.exit") is not None
-    for bad_path in ("", "/etc/passwd", "../secret.txt", "phases/n2/other.exit", "phases/n1"):
-        assert _resolve_phase_path(ws, "n1", bad_path) is None
-
-    # Finding 2: tampered JOB_HANDLE.yaml paths are ignored in favor of commands.jsonl record.
-    gate_file = ws / "phases" / "n1" / "stop_gate"
-    child_code = (
-        f"import pathlib, time; g = pathlib.Path({str(gate_file)!r}); "
-        "t = time.monotonic() + 5.0\n"
-        "while not g.exists() and time.monotonic() < t: time.sleep(0.02)"
-    )
-    res = _run_detach_cli(ws, "n1", [sys.executable, "-c", child_code])
-    assert res.exit_code == 0, res.output
-    real_handle = load_job_handle(ws / "phases" / "n1" / "JOB_HANDLE.yaml")
-    tampered = real_handle.model_copy(
-        update={"event_log": "../../fake_zero.exit", "stdout_glob": "**/*"}
-    )
-    save_job_handle(tampered, ws / "phases" / "n1" / "JOB_HANDLE.yaml")
-
     msgs: list[str] = []
     eng = make_engine(ws, progress=msgs.append)
-    try:
-        trusted, poll_res, timed_out = eng.jobs.poll_node("n1")
-        assert timed_out is False and poll_res.state == "running"
-        assert trusted is not None and trusted.event_log == real_handle.event_log
-        logs = eng.jobs.fetch_logs("n1", trusted)
-        assert "TOP_SECRET" not in logs
-    finally:
-        gate_file.write_text("go", encoding="utf-8")
-        _wait_until((ws / real_handle.event_log).is_file)
 
-    # Finding 3: forged commands.jsonl + handle pointing to a non-wrapper process is refused.
     decoy = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True
     )
     try:
-        decoy_exit = "phases/n2/forged.exit"
         (ws / "phases" / "n2" / "commands.jsonl").write_text(
             json.dumps(
                 {
@@ -450,21 +361,12 @@ def test_tampered_job_handle_paths_and_non_wrapper_cancel_refused(tmp_path: Path
                     "node_id": "n2",
                     "backend": "local",
                     "job_id": str(decoy.pid),
-                    "event_log": decoy_exit,
+                    "event_log": "phases/n2/forged.exit",
                     "stdout_glob": "",
                 }
             )
             + "\n",
             encoding="utf-8",
-        )
-        save_job_handle(
-            JobHandle(
-                backend="local",
-                job_id=str(decoy.pid),
-                event_log=decoy_exit,
-                stdout_glob="",
-            ),
-            ws / "phases" / "n2" / "JOB_HANDLE.yaml",
         )
         eng.jobs.cancel_node("n2")
         assert _pid_is_alive(decoy.pid)

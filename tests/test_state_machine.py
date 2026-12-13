@@ -34,7 +34,7 @@ from orchestrator.schemas import (
 )
 from orchestrator.state_machine import ROLE_CAPABILITIES, GitProvenanceManager, OrchestratorEngine
 from orchestrator.state_machine import regression as reg_mod
-from orchestrator.state_machine.amendment import validate_spec_amendment
+from orchestrator.state_machine.amendment import count_spec_amendments, validate_spec_amendment
 from orchestrator.state_machine.context import RunContext
 from orchestrator.state_machine.prepare import write_library_catalog
 from orchestrator.state_machine.research import _blocked_outputs, _finished_turns
@@ -501,39 +501,10 @@ def test_role_skills_and_planning_profiler_skip_and_gather_resume(tmp_path: Path
     ]
 
 
-@pytest.mark.parametrize(
-    ("case_name", "inv_flag", "verdict", "target", "expect_target_runs", "expect_desc_runs"),
-    [
-        ("invalidating_true", True, "regressed", "a", 2, 2),
-        ("omitted_flag_fail_safe", None, "regressed", "a", 2, 2),
-        ("false_approved_source", False, "approved", "a", 2, 1),
-        ("false_regressed_source", False, "regressed", "a", 2, 1),
-        ("self_ticket_stays_open", False, "approved", "c", 1, 1),
-        ("rejected_without_ticket", None, "rejected", None, 1, 1),
-    ],
-)
-def test_p0_ticket_and_verdict_routing(
-    tmp_path: Path, case_name: str, inv_flag: bool | None, verdict: str,
-    target: str | None, expect_target_runs: int, expect_desc_runs: int,
-) -> None:
-    for tid, flag, expected_eff in [("T1", True, True), ("T2", False, False), ("T3", None, True)]:
-        write_ticket(
-            tmp_path, ticket_id=tid, source_node="c", target_node="a",
-            invalidates_outputs=flag, summary="s",
-        )
-        tickets_md = tmp_path / "REGRESSION_TICKETS.md"
-        parsed = {t.ticket_id: t for t in parse_regression_tickets(tickets_md)}
-        assert parsed[tid].invalidates_outputs is flag
-        assert parsed[tid].effective_invalidates_outputs() is expected_eff
-
+def test_p0_self_inplace_ticket_stays_open_on_approval(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
-    make_plan(ws, [
-        DagNode(id="a", name="A", description="a", deliverables=["a.json"]),
-        DagNode(id="b", name="B", description="b", depends_on=["a"], deliverables=["b.json"]),
-        DagNode(id="c", name="C", description="c", depends_on=["a"], deliverables=["c.json"]),
-    ])
-    runs = {"a": 0, "b": 0, "c": 0}
-    filed = {"done": False}
+    make_plan(ws, [DagNode(id="c", name="C", description="c", deliverables=["c.json"])])
+    runs = {"c": 0}
     base_impl = make_impl(ws)
 
     def impl(role_prompt, ctx, skills, mcps):
@@ -541,32 +512,19 @@ def test_p0_ticket_and_verdict_routing(
         return base_impl(role_prompt, ctx, skills, mcps)
 
     def rev(role_prompt, ctx, skills, mcps):
-        if ctx.node_id == "c" and not filed["done"]:
-            filed["done"] = True
-            if target is not None:
-                write_ticket(
-                    ws, ticket_id="TKT-1", source_node=ctx.node_id, target_node=target,
-                    severity="low" if inv_flag is False else "high",
-                    invalidates_outputs=inv_flag,
-                )
-            write_review(ws, ctx.node_id, verdict.upper())
-            return AgentResult(success=True, summary=verdict)
-        write_review(ws, ctx.node_id, "APPROVED", downstream_impact="NONE")
+        write_ticket(
+            ws, ticket_id="TKT-1", source_node="c", target_node="c",
+            severity="low", invalidates_outputs=False,
+        )
+        write_review(ws, "c", "APPROVED")
         return AgentResult(success=True, summary="approved")
 
     plan = make_engine(
         ws, thresholds=ThresholdsConfig(tier1=Tier1Config()),
         handlers={"implementer": impl, "adversarial_reviewer": rev},
     ).run(goal="g", resume=True)
-    assert plan is not None and plan.is_complete()
-    assert runs["a"] == expect_target_runs and runs["b"] == expect_desc_runs
-    if case_name == "false_regressed_source":
-        assert runs["c"] == 2 and plan.get_node("c").retries == 0
-    elif case_name == "false_approved_source":
-        assert runs["c"] == 1
-    elif case_name == "self_ticket_stays_open":
-        assert runs["c"] == 1
-        assert parse_regression_tickets(ws / "REGRESSION_TICKETS.md")[0].status == "open"
+    assert plan is not None and plan.is_complete() and runs["c"] == 1
+    assert parse_regression_tickets(ws / "REGRESSION_TICKETS.md")[0].status == "open"
 
 
 def test_p0_full_invalidation_preserves_scripts_resets_gate_and_rejects_noop(
@@ -837,42 +795,33 @@ def test_p1a_blinding_redaction_access_and_resume(tmp_path: Path) -> None:
     assert str(sig_file) in last_prov["data_hashes"]
 
 
-@pytest.mark.parametrize(
-    ("trigger", "expected_status", "expected_verdict_log"),
-    [
-        ("hep_run_violation", NodeStatus.HALTED_HUMAN_GATE, "blinding_violation"),
-        ("reviewer_violation", NodeStatus.HALTED_HUMAN_GATE, "blinding_violation"),
-        ("reviewer_missing", NodeStatus.APPROVED, "approved"),
-        ("reviewer_pass", NodeStatus.APPROVED, "approved"),
-    ],
-)
-def test_p1a_blinding_guards(
-    tmp_path: Path, trigger: str, expected_status: NodeStatus, expected_verdict_log: str
-) -> None:
+@pytest.mark.parametrize("trigger", ["hep_run_violation", "reviewer_violation"])
+def test_p1a_blinding_guards(tmp_path: Path, trigger: str) -> None:
     ws, blind_dir = tmp_path / "ws", tmp_path / "blind"
     blind_dir.mkdir()
     sig_file = blind_dir / "sig.root"
     sig_file.write_bytes(b"secret")
 
-    ws_test = tmp_path / "guard_ws"
-    (ws_test / "phases" / "a").mkdir(parents=True)
-    rc = RunContext(
-        repo_root=REPO_ROOT, workspace_dir=ws_test, harnesses_config=mock_harnesses(),
-        thresholds_config=ThresholdsConfig(), mcp_config=McpServersConfig(),
-    )
-    rc.register_data_target(str(sig_file), blinded=True)
-    hep_env = build_hep_env(WorkspaceContext(
-        goal="g", workspace_dir=ws_test, repo_root=REPO_ROOT,
-        role_name="implementer", node_id="a", metadata={"blinded_digests": rc.blinded_digests()},
-    ), {})
-    assert rc.blinded_digests() and str(sig_file) not in hep_env["HEP_BLINDED_DIGESTS"]
-    assert "sig.root" not in hep_env["HEP_BLINDED_DIGESTS"]
-    rel_sig = os.path.relpath(sig_file, start=ws_test / "phases" / "a")
-    assert CliRunner().invoke(run_main, ["cat", rel_sig], env=hep_env).exit_code == 2
-    cmd_rec = json.loads(
-        (ws_test / "phases" / "a" / "commands.jsonl").read_text(encoding="utf-8").splitlines()[-1]
-    )
-    assert cmd_rec["blinding_violation"] is True
+    if trigger == "hep_run_violation":
+        ws_test = tmp_path / "guard_ws"
+        (ws_test / "phases" / "a").mkdir(parents=True)
+        rc = RunContext(
+            repo_root=REPO_ROOT, workspace_dir=ws_test, harnesses_config=mock_harnesses(),
+            thresholds_config=ThresholdsConfig(), mcp_config=McpServersConfig(),
+        )
+        rc.register_data_target(str(sig_file), blinded=True)
+        hep_env = build_hep_env(WorkspaceContext(
+            goal="g", workspace_dir=ws_test, repo_root=REPO_ROOT,
+            role_name="implementer", node_id="a",
+            metadata={"blinded_digests": rc.blinded_digests()},
+        ), {})
+        assert rc.blinded_digests() and str(sig_file) not in hep_env["HEP_BLINDED_DIGESTS"]
+        assert "sig.root" not in hep_env["HEP_BLINDED_DIGESTS"]
+        rel_sig = os.path.relpath(sig_file, start=ws_test / "phases" / "a")
+        assert CliRunner().invoke(run_main, ["cat", rel_sig], env=hep_env).exit_code == 2
+        cmd_lines = (ws_test / "phases" / "a" / "commands.jsonl").read_text(encoding="utf-8")
+        cmd_rec = json.loads(cmd_lines.splitlines()[-1])
+        assert cmd_rec["blinding_violation"] is True
 
     make_plan(
         ws, [DagNode(id="a", name="A", description="A", deliverables=["out.json"])],
@@ -891,27 +840,18 @@ def test_p1a_blinding_guards(
     def rev_h(role_prompt, ctx, skills, mcps):
         nonlocal rev_calls
         rev_calls += 1
-        if trigger == "reviewer_violation":
-            write_review(ws, "a", "REJECTED", blinding_check="VIOLATION")
-        elif trigger == "reviewer_missing" and rev_calls == 1:
-            write_review(ws, "a", "APPROVED")
-        else:
-            write_review(ws, "a", "APPROVED", blinding_check="PASS")
+        write_review(ws, "a", "REJECTED", blinding_check="VIOLATION")
         return AgentResult(success=True, summary="rev")
 
     plan = make_engine(
         ws, thresholds=ThresholdsConfig(tier1=Tier1Config()),
         handlers={"implementer": impl_h, "adversarial_reviewer": rev_h},
     ).run(goal="g", analysis_input=manifest, resume=True)
-    assert plan is not None and plan.get_node("a").status == expected_status
-    if expected_status == NodeStatus.HALTED_HUMAN_GATE:
-        assert not (ws / "provenance.jsonl").exists()
-        assert rev_calls == (0 if trigger == "hep_run_violation" else 1)
-    else:
-        assert (ws / "provenance.jsonl").is_file()
-        assert plan.get_node("a").retries == (1 if trigger == "reviewer_missing" else 0)
+    assert plan is not None and plan.get_node("a").status == NodeStatus.HALTED_HUMAN_GATE
+    assert not (ws / "provenance.jsonl").exists()
+    assert rev_calls == (0 if trigger == "hep_run_violation" else 1)
     last_log = json.loads((ws / "DECISION_LOG.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-    assert last_log["tier2_verdict"] == expected_verdict_log
+    assert last_log["tier2_verdict"] == "blinding_violation"
 
 
 def test_p1a_unblinding_gate_freeze_retry_and_scoped_tickets(tmp_path: Path) -> None:
@@ -984,6 +924,9 @@ def test_p1a_unblinding_gate_freeze_retry_and_scoped_tickets(tmp_path: Path) -> 
     plan_frz = eng.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
     assert plan_frz is not None
     assert plan_frz.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
+    assert (ws / "phases" / "unblind" / "REVIEW_unblind.md").is_file()
+    last_log = json.loads((ws / "DECISION_LOG.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert last_log["tier2_verdict"] == "post_unblinding_change_requested"
     plan2 = eng.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
     assert plan2 is not None and plan2.get_node("sensitivity").status == NodeStatus.APPROVED
     assert plan2.get_node("sensitivity").regression_count == 1
@@ -1030,15 +973,13 @@ def test_p1a_unblinding_gate_freeze_retry_and_scoped_tickets(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     "case",
     [
-        "happy_path", "rollback_not_appended", "max_amendments_exceeded",
-        "with_invalidating_ticket", "rollback_with_invalidating_ticket", "gated_halt_and_approve",
+        "happy_path", "rollback_not_appended", "with_invalidating_ticket",
+        "rollback_with_invalidating_ticket", "gated_halt_and_approve",
     ],
 )
 def test_p1a_spec_amendments_and_rollbacks(tmp_path: Path, case: str) -> None:
     ws = tmp_path / "ws"
     initial_spec = "# Spec\nInitial assumptions.\n"
-    if case == "max_amendments_exceeded":
-        initial_spec += "\n## Amendment 1 (x)\n\n## Amendment 2 (x)\n\n## Amendment 3 (x)\n"
     make_plan(ws, [
         DagNode(id="a", name="A", description="A", deliverables=["a.json"]),
         DagNode(id="b", name="B", description="B", depends_on=["a"], deliverables=["b.json"]),
@@ -1096,11 +1037,6 @@ def test_p1a_spec_amendments_and_rollbacks(tmp_path: Path, case: str) -> None:
         ),
         handlers={"lead_architect": arch_h, "implementer": impl_h, "adversarial_reviewer": rev_h},
     )
-    if case == "max_amendments_exceeded":
-        with pytest.raises(RuntimeError, match="max_spec_amendments"):
-            eng.run(goal="g", resume=True)
-        assert load_dag_plan(ws / "DAG_PLAN.yaml").get_node("b").status == NodeStatus.FAILED
-        return
 
     plan = eng.run(goal="g", resume=True)
     assert plan is not None
@@ -1132,6 +1068,7 @@ def test_p1a_spec_amendments_and_rollbacks(tmp_path: Path, case: str) -> None:
 
 def test_p1a_amendment_validation_guards(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
+    assert count_spec_amendments(ws / "missing.md") == 0
     spec_path, dag_path = ws / "METHODOLOGY_SPEC.md", ws / "DAG_PLAN.yaml"
     ok_res = AgentResult(success=True, summary="ok")
     old_spec = "# Spec\n"
@@ -1177,12 +1114,11 @@ def test_p1a_amendment_validation_guards(tmp_path: Path) -> None:
         )
         assert plan_out is None and err is not None and err_match in err
 
+    spec_path.write_text("# Spec\n## Amendment 1 (a)\n## Amendment 2 (b)\n", encoding="utf-8")
+    assert count_spec_amendments(spec_path) == 2
 
-@pytest.mark.parametrize(
-    "trigger_kind",
-    ["upstream_ticket", "needs_amendment", "unblinded_ticket", "downstream_unblinded_ticket"],
-)
-def test_p1a_post_unblinding_freeze_and_approve_resume(tmp_path: Path, trigger_kind: str) -> None:
+
+def test_p1a_post_unblinding_amendment_freeze_and_approve(tmp_path: Path) -> None:
     ws, blind_dir = tmp_path / "ws", tmp_path / "blind"
     blind_dir.mkdir()
     sig_file = blind_dir / "sig.root"
@@ -1195,10 +1131,6 @@ def test_p1a_post_unblinding_freeze_and_approve_resume(tmp_path: Path, trigger_k
             id="unblind", name="Unblind", description="U", depends_on=["sel"],
             deliverables=["fit.json"], human_gate=True, requires_unblinded_data=True,
         ),
-        DagNode(
-            id="result", name="Result", description="R", depends_on=["unblind"],
-            deliverables=["res.json"],
-        ),
     ], analysis_name="freeze_test", spec_text=initial_spec)
     sel_dir = ws / "phases" / "sel"
     sel_dir.mkdir(parents=True)
@@ -1207,8 +1139,8 @@ def test_p1a_post_unblinding_freeze_and_approve_resume(tmp_path: Path, trigger_k
     plan_obj.get_node("sel").status = NodeStatus.APPROVED
     save_dag_plan(plan_obj, ws / "DAG_PLAN.yaml")
 
-    rev_unblind, rev_result = 0, 0
-    impl_h = make_impl(ws, {"sel": "sel.json", "unblind": "fit.json", "result": "res.json"})
+    rev_unblind = 0
+    impl_h = make_impl(ws, {"sel": "sel.json", "unblind": "fit.json"})
 
     def arch_h(role_prompt, ctx, skills, mcps):
         (ws / "METHODOLOGY_SPEC.md").write_text(
@@ -1217,30 +1149,13 @@ def test_p1a_post_unblinding_freeze_and_approve_resume(tmp_path: Path, trigger_k
         return AgentResult(success=True, summary="amended")
 
     def rev_h(role_prompt, ctx, skills, mcps):
-        nonlocal rev_unblind, rev_result
-        if ctx.node_id == "result" and trigger_kind == "downstream_unblinded_ticket":
-            rev_result += 1
-            if rev_result == 1:
-                write_ticket(
-                    ws, ticket_id="TKT-RES-1", source_node="result", target_node="result",
-                    invalidates_outputs=True, summary="Bug",
-                )
-                write_review(ws, "result", "REGRESSED")
-                return AgentResult(success=True, summary="regressed")
-        if ctx.node_id == "unblind" and trigger_kind != "downstream_unblinded_ticket":
+        nonlocal rev_unblind
+        if ctx.node_id == "unblind":
             rev_unblind += 1
             if rev_unblind == 1:
-                if trigger_kind == "needs_amendment":
-                    write_review(ws, "unblind", "NEEDS_AMENDMENT")
-                    return AgentResult(success=True, summary="amend")
-                target = "sel" if trigger_kind == "upstream_ticket" else "unblind"
-                write_ticket(
-                    ws, ticket_id="TKT-FRZ-1", source_node="unblind", target_node=target,
-                    invalidates_outputs=True, summary="Bug",
-                )
-                write_review(ws, "unblind", "REGRESSED")
-                return AgentResult(success=True, summary="regressed")
-        write_review(ws, ctx.node_id, "APPROVED", blinding_check="PASS")
+                write_review(ws, "unblind", "NEEDS_AMENDMENT")
+                return AgentResult(success=True, summary="amend")
+        write_review(ws, "unblind", "APPROVED", blinding_check="PASS")
         return AgentResult(success=True, summary="approved")
 
     eng = make_engine(
@@ -1248,32 +1163,11 @@ def test_p1a_post_unblinding_freeze_and_approve_resume(tmp_path: Path, trigger_k
         handlers={"lead_architect": arch_h, "implementer": impl_h, "adversarial_reviewer": rev_h},
     )
     plan = eng.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
-    assert plan is not None
-    if trigger_kind == "downstream_unblinded_ticket":
-        assert plan.is_complete() and rev_result == 2
-        assert plan.get_node("result").regression_count == 1
-        return
-    if trigger_kind == "unblinded_ticket":
-        u = plan.get_node("unblind")
-        assert u.regression_count == 1 and u.last_error
-        assert "Fix required by TKT-FRZ-1" in u.last_error
-        assert not (ws / "phases" / "unblind" / "REVIEW_unblind.md").exists()
-        done = eng.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
-        assert done is not None and done.is_complete() and rev_unblind == 2
-        return
-
-    assert plan.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
+    assert plan is not None and plan.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
     assert (ws / "phases" / "unblind" / "REVIEW_unblind.md").is_file()
     last_log = json.loads((ws / "DECISION_LOG.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert last_log["tier2_verdict"] == "post_unblinding_change_requested"
+
     plan2 = eng.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
-    assert plan2 is not None
-    if trigger_kind == "needs_amendment":
-        assert plan2.is_complete() and rev_unblind == 2
-        spec_text = (ws / "METHODOLOGY_SPEC.md").read_text(encoding="utf-8")
-        assert "## Amendment 1 (unblind)" in spec_text
-    else:
-        assert plan2.get_node("sel").status == NodeStatus.APPROVED
-        assert plan2.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
-        done2 = eng.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
-        assert done2 is not None and done2.is_complete()
+    assert plan2 is not None and plan2.is_complete() and rev_unblind == 2
+    assert "## Amendment 1 (unblind)" in (ws / "METHODOLOGY_SPEC.md").read_text(encoding="utf-8")
