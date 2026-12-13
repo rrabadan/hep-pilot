@@ -5,7 +5,7 @@ description: Experiment-agnostic, bounded read-only profiling of HEP ntuples (RO
 
 # Data Profiling Skill (`sub_data_profiler`)
 
-Use this skill when writing `workspace/DATA_PROFILE.md` during Planning gather.
+Use this skill when writing `DATA_PROFILE.md` during Planning gather.
 
 ## Procedure
 1. **Prefer Bound Read-Only Tools:** If a read-only `compute` MCP server is bound, discover tools via `list_tools` first. Otherwise run bounded read-only Python through `hep-run`:
@@ -15,7 +15,8 @@ Use this skill when writing `workspace/DATA_PROFILE.md` during Planning gather.
    t = f['Events']; g = collections.Counter(k.split('_')[0] for k in t.keys()); \
    print(g.most_common(30))"
    ```
+   If you write a reusable profiling script, save it under `scripts/` in the workspace (e.g. `scripts/profile_data.py`, never `/tmp/` or outside the workspace) and run it with `hep-run python scripts/profile_data.py`.
 2. **Never Read Full Datasets or Blinded Targets:** Inspect tree metadata (`num_entries`, branch typenames) and at most a bounded slice (`entry_stop=10000` on one file). Inspect only the visible dataset / declared `blinded_view` paths passed in your request.
 3. **Group Large Schemas by Prefix:** Real ntuples often have 500–2,000+ branches. Record exact tree/collection names (including `Runs` / luminosity / metadata trees), total entries, and prefix-grouped counts + types (`Muon_*`, `Jet_*`, `HLT_*`, ...). List individual branch names only for core physics objects, weights, triggers, and event IDs.
 4. **Sanity & Stack Inventory:** Check candidate weight/normalization branches, `NaN`/`Inf`/sentinel anomalies and duplicate event keys on the bounded slice, and list Python + installed HEP package versions (`uproot`, `awkward`, `iminuit`, `scipy`, `numpy`, ...). If blinding is active, note explicitly that `DATA_PROFILE.md` covers visible / `blinded_view` data only.
-5. **Fail Closed:** If datasets are missing, cannot be opened, or `uproot` is absent, write `workspace/DATA_PROFILE.md` starting with `Status: BLOCKED — <reason>`.
+5. **Fail Closed (Headless):** You run without a human; never ask questions or request permission. If datasets are missing, cannot be opened, commands fail, or `uproot` is absent, write `DATA_PROFILE.md` starting with `Status: BLOCKED — <reason>` and exit.
