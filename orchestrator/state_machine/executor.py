@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 from orchestrator.harness_adapter import AgentResult
@@ -21,6 +23,7 @@ from orchestrator.state_machine.routing import (
     Action,
     Amend,
     Approve,
+    AwaitingJob,
     Fail,
     FixInPlace,
     Halt,
@@ -150,7 +153,7 @@ class Executor:
                     confidence=confidence,
                     progress=prog,
                 )
-            case Fail(reason=reason):
+            case Fail(reason=reason, tag=tag):
                 node.status = NodeStatus.FAILED
                 node.last_error = reason
                 save_dag_plan(plan, dag_path)
@@ -160,11 +163,27 @@ class Executor:
                         agent_role="orchestrator",
                         proposal=reason,
                         tier1_confidence=confidence,
-                        tier2_verdict="failed_max_spec_amendments",
+                        tier2_verdict=tag,
                     )
                 )
                 self.ctx.emit_progress(f"[{node.id}] FAILED ({reason})")
                 raise RuntimeError(reason)
+            case AwaitingJob():
+                node.status = NodeStatus.AWAITING_JOB
+                node.last_error = None
+                save_dag_plan(plan, dag_path)
+                self.ctx.decision_logger.log(
+                    DecisionLogEntry(
+                        node_id=node.id,
+                        agent_role="implementer",
+                        proposal=impl_res.summary,
+                        citations=impl_res.citations,
+                        tier2_verdict="awaiting_job",
+                    )
+                )
+                self.ctx.emit_progress(
+                    f"[{node.id}] job submitted -> AWAITING_JOB (total=${self.ctx.total_cost:.4f})"
+                )
             case Amend():
                 self._apply_amendment(
                     plan=plan,
@@ -426,6 +445,7 @@ class Executor:
             )
         node.status = NodeStatus.PENDING
         save_dag_plan(plan, dag_path)
+        self._append_attempt_reset(node.id)
         self.ctx.decision_logger.log(
             DecisionLogEntry(
                 node_id=node.id,
@@ -439,3 +459,14 @@ class Executor:
         self.ctx.emit_progress(
             f"[{node.id}] retry {node.retries}/{max_retries} scheduled: {truncate_inline(reason)}"
         )
+
+    def _append_attempt_reset(self, node_id: str) -> None:
+        log_path = self.ctx.workspace_dir / "phases" / node_id / "commands.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+            "kind": "attempt_reset",
+            "node_id": node_id,
+        }
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")

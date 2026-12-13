@@ -33,7 +33,8 @@ from orchestrator.environment import (
     lock_hash_for,
     run_prefix,
 )
-from orchestrator.paths import resolve_local_target
+from orchestrator.paths import is_remote_uri, remote_uri_prefixes, resolve_local_target
+from orchestrator.schemas import JobHandle, save_job_handle
 
 DEFAULT_MAX_COMMAND_SECONDS = 1800
 EXIT_TIMEOUT = 124
@@ -125,6 +126,12 @@ def _has_blinding_violation(command: Sequence[str], cwd: Path) -> bool:
         cleaned = cand.strip().strip("\"'")
         if not cleaned:
             continue
+        if is_remote_uri(cleaned):
+            for prefix in remote_uri_prefixes(cleaned):
+                digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()
+                if digest in blinded:
+                    return True
+            continue
         if not glob.has_magic(cleaned):
             probe = Path(cleaned).expanduser()
             probe = probe if probe.is_absolute() else cwd / probe
@@ -138,6 +145,124 @@ def _has_blinding_violation(command: Sequence[str], cwd: Path) -> bool:
             if digest in blinded:
                 return True
     return False
+
+
+def _rel_to_workspace(path: Path, workspace: Path) -> str:
+    try:
+        return str(path.relative_to(workspace)) or "."
+    except ValueError:
+        return str(path)
+
+
+def _execute_detached(
+    argv: list[str],
+    *,
+    workspace: Path,
+    cwd: Path,
+    node_id: str,
+    display: list[str],
+    poll_interval: int,
+    max_wait_hours: float,
+    collect: str,
+) -> int:
+    if not node_id or _is_planning_id(node_id):
+        raise click.UsageError("--detach requires a DAG node phase (HEP_NODE_ID).")
+    rel_cwd = _rel_to_workspace(cwd, workspace)
+    if _has_blinding_violation(display, cwd):
+        click.echo(
+            "hep-run: refusing detached command — an argument resolves to a blinded dataset.",
+            err=True,
+        )
+        _append_log(
+            workspace,
+            node_id,
+            {
+                "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+                "kind": "run_detached",
+                "node_id": node_id,
+                "role": os.environ.get("HEP_ROLE") or None,
+                "argv": display,
+                "cwd": rel_cwd,
+                "exit_code": 2,
+                "timed_out": False,
+                "blinding_violation": True,
+                "timeout_seconds": None,
+                "duration_seconds": 0.0,
+                "env_manager": detect_manager(workspace),
+                "env_lock_hash": lock_hash_for(workspace),
+            },
+        )
+        return 2
+
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ_%f")
+    log_path = cwd / f"job_{stamp}.log"
+    exit_path = cwd / f"job_{stamp}.exit"
+    wrapper_script = (
+        'exit_file="$1"; shift; "$@"; rc=$?; '
+        'printf "%s\\n" "$rc" > "${exit_file}.tmp" && '
+        'mv "${exit_file}.tmp" "$exit_file"; exit "$rc"'
+    )
+    wrapper_argv = ["sh", "-c", wrapper_script, "_", str(exit_path), *argv]
+    sub_env = _run_env(workspace)
+    try:
+        with log_path.open("wb") as log_fh:
+            proc = subprocess.Popen(
+                wrapper_argv,
+                cwd=str(cwd),
+                env=sub_env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+    except OSError as exc:
+        click.echo(f"hep-run: cannot start {argv[0]!r}: {exc}", err=True)
+        return 127
+
+    job_id = str(proc.pid)
+    rel_exit = _rel_to_workspace(exit_path, workspace)
+    rel_log = _rel_to_workspace(log_path, workspace)
+    _append_log(
+        workspace,
+        node_id,
+        {
+            "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+            "kind": "run_detached",
+            "node_id": node_id,
+            "role": os.environ.get("HEP_ROLE") or None,
+            "backend": "local",
+            "job_id": job_id,
+            "event_log": rel_exit,
+            "stdout_glob": rel_log,
+            "argv": display,
+            "cwd": rel_cwd,
+            "timeout_seconds": None,
+            "env_manager": detect_manager(workspace),
+            "env_lock_hash": lock_hash_for(workspace),
+        },
+    )
+    handle = JobHandle(
+        backend="local",
+        job_id=job_id,
+        event_log=rel_exit,
+        stdout_glob=rel_log,
+        poll_interval_seconds=poll_interval,
+        max_wait_hours=max_wait_hours,
+        collect=collect,
+    )
+    save_job_handle(handle, cwd / "JOB_HANDLE.yaml")
+    click.echo(
+        json.dumps(
+            {
+                "backend": "local",
+                "job_id": job_id,
+                "event_log": rel_exit,
+                "stdout_glob": rel_log,
+            }
+        )
+    )
+    return 0
 
 
 def _execute(
@@ -246,8 +371,39 @@ def _timeout(override: int | None) -> int:
     default=None,
     help="Seconds before the command is killed (default: HEP_MAX_COMMAND_SECONDS).",
 )
+@click.option(
+    "--detach",
+    is_flag=True,
+    help="Start COMMAND detached in its own session and write phases/<node>/JOB_HANDLE.yaml.",
+)
+@click.option(
+    "--poll-interval",
+    type=click.IntRange(min=1),
+    default=120,
+    show_default=True,
+    help="Orchestrator poll interval in seconds when --detach is used.",
+)
+@click.option(
+    "--max-wait-hours",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=24.0,
+    show_default=True,
+    help="Maximum wall-clock wait hours when --detach is used.",
+)
+@click.option(
+    "--collect",
+    default="",
+    help="Note passed to the collect turn once the detached job finishes.",
+)
 @click.argument("command", nargs=-1, type=click.UNPROCESSED, required=True)
-def run_main(timeout: int | None, command: tuple[str, ...]) -> None:
+def run_main(
+    timeout: int | None,
+    detach: bool,
+    poll_interval: int,
+    max_wait_hours: float,
+    collect: str,
+    command: tuple[str, ...],
+) -> None:
     """Run COMMAND in the analysis environment, in this node's phase directory.
 
     No shell is involved; use `hep-run bash -c "..."` for pipes or `&&`.
@@ -256,6 +412,18 @@ def run_main(timeout: int | None, command: tuple[str, ...]) -> None:
     node_id = _node_id()
     cwd = _phase_dir(workspace, node_id)
     argv = [*run_prefix(workspace), *command]
+    if detach:
+        code = _execute_detached(
+            argv,
+            workspace=workspace,
+            cwd=cwd,
+            node_id=node_id,
+            display=list(command),
+            poll_interval=poll_interval,
+            max_wait_hours=max_wait_hours,
+            collect=collect,
+        )
+        sys.exit(code)
     code = _execute(
         argv,
         workspace=workspace,

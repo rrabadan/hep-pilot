@@ -33,6 +33,7 @@ from orchestrator.schemas import (
     parse_blinding_check,
     parse_regression_tickets,
     parse_review_verdict,
+    redact_analysis_input,
     save_analysis_input,
     save_dag_plan,
     save_indexed_references,
@@ -397,3 +398,49 @@ def test_p1a_blinding_schema_validation(tmp_path: Path) -> None:
     rev.write_text("Verdict: NEEDS_AMENDMENT\nBlinding check: `VIOLATION`\n", encoding="utf-8")
     assert parse_review_verdict(rev) == "needs_amendment"
     assert parse_blinding_check(rev) == "violation"
+
+
+def test_awaiting_job_ready_exclusion_and_blinded_aliases(tmp_path: Path) -> None:
+    plan = DagPlan(
+        analysis_name="jobs",
+        goal="g",
+        nodes=[
+            DagNode(id="a", name="A", description="A", status=NodeStatus.AWAITING_JOB),
+            DagNode(id="b", name="B", description="B", depends_on=["a"]),
+            DagNode(id="c", name="C", description="C"),
+        ],
+    )
+    assert [n.id for n in plan.ready_nodes()] == ["c"]
+
+    with pytest.raises(ValueError, match="only valid when blinded=True"):
+        DatasetInput(path="/data/vis.root", aliases=["/data/alias.root"], blinded=False)
+    with pytest.raises(ValueError, match="without wildcards"):
+        DatasetInput(path="root://xrd.example.org//store/Run2024*", blinded=True)
+    with pytest.raises(ValueError, match="without wildcards"):
+        DatasetInput(
+            path="root://xrd.example.org//store/Run2024C",
+            aliases=["root://eos.example.org//eos/Run2024*"],
+            blinded=True,
+        )
+    with pytest.raises(ValueError, match="absolute path"):
+        DatasetInput(
+            path="root://xrd.example.org//store/Run2024C",
+            aliases=["relative/mount/dir"],
+            blinded=True,
+        )
+
+    mount_dir = tmp_path / "eos_mount"
+    mount_dir.mkdir()
+    manifest = AnalysisInput(
+        goal="g",
+        datasets=[
+            DatasetInput(
+                path="root://cms-xrd-global.cern.ch//store/data/Run2024C",
+                aliases=["root://eoscms.cern.ch//eos/cms/store/data/Run2024C", str(mount_dir)],
+                blinded=True,
+            )
+        ],
+    )
+    redacted = redact_analysis_input(manifest)
+    assert redacted.datasets[0].path == "<blinded>"
+    assert redacted.datasets[0].aliases == ["<blinded>", "<blinded>"]

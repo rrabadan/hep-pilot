@@ -37,6 +37,9 @@ def prepare(
 
     for ds in analysis_input.datasets:
         ctx.register_data_target(ds.path, blinded=ds.blinded)
+        if ds.blinded:
+            for alias in ds.aliases:
+                ctx.register_data_target(alias, blinded=True)
         if ds.blinded_view:
             ctx.register_data_target(ds.blinded_view, blinded=False, blinded_view=True)
 

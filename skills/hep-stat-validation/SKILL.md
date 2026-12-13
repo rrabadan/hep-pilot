@@ -16,3 +16,6 @@ Use this skill during `event_selection` and `stat_fit` phases to verify statisti
 
 ## Helper Script
 Run `python skills/hep-stat-validation/scripts/run_stat_checks.py <stat_validation.json>` to evaluate all checks and exit non-zero on failure.
+
+## Long-Running Fits & Toys
+For toy throws or scans that may exceed `HEP_MAX_COMMAND_SECONDS`, launch them via `hep-run --detach --collect "Summarize toys and update deliverables" <cmd...>` and end the turn; the orchestrator polls `JOB_HANDLE.yaml` deterministically (`awaiting_job`) and invokes a collect turn upon completion.

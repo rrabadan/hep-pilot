@@ -11,8 +11,9 @@ from orchestrator.schemas import GateDecision, RegressionTicket
 class Outcome:
     """What happened in the current attempt (or stored review on gate resume)."""
 
-    tier1: GateDecision
+    tier1: GateDecision | None = None
     tier1_findings: tuple[str, ...] = ()
+    job_submitted: bool = False
     review_ok: bool = False
     verdict: str | None = None
     blinding_check: str | None = None
@@ -37,11 +38,18 @@ class NodeFacts:
     max_amendments: int
     topo: tuple[str, ...]
     unblinded_targets: frozenset[str]
+    jobs_used: int = 0
+    max_jobs: int = 5
 
 
 @dataclass(frozen=True)
 class Approve:
     exclude_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class AwaitingJob:
+    pass
 
 
 @dataclass(frozen=True)
@@ -82,9 +90,10 @@ class FixInPlace:
 @dataclass(frozen=True)
 class Fail:
     reason: str
+    tag: str = "failed_max_spec_amendments"
 
 
-Action = Approve | Retry | Requeue | Halt | Amend | Invalidate | FixInPlace | Fail
+Action = Approve | AwaitingJob | Retry | Requeue | Halt | Amend | Invalidate | FixInPlace | Fail
 
 
 def _review_retry_reason(o: Outcome, f: NodeFacts) -> str:
@@ -104,8 +113,19 @@ def _review_retry_reason(o: Outcome, f: NodeFacts) -> str:
 
 
 def decide(o: Outcome, f: NodeFacts) -> Action:
-    """Pure ordered node-routing table (Rows 1-13 of SPEC_PRUNE §2.3)."""
+    """Pure ordered node-routing table (Rows 0a-0b and 1-13 of SPEC_PRUNE / SPEC_P1b)."""
     review_name = f"REVIEW_{f.node_id}.md"
+
+    # Row 0a: Async job budget exhausted
+    if o.job_submitted and f.jobs_used >= f.max_jobs:
+        return Fail(
+            reason=f"Guardrail exceeded: max_jobs_per_node ({f.max_jobs}) reached.",
+            tag="failed_max_jobs",
+        )
+
+    # Row 0b: Valid async job submitted
+    if o.job_submitted:
+        return AwaitingJob()
 
     # Row 1: Tier-1 HALT_HUMAN_GATE
     if o.tier1 == GateDecision.HALT_HUMAN_GATE:

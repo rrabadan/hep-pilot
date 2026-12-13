@@ -19,6 +19,8 @@ from orchestrator.paths import (
     BLINDED_PATH_PLACEHOLDER,
     is_remote_uri,
     local_dataset_bounds,
+    normalize_remote_uri,
+    remote_uri_prefixes,
     resolve_local_target,
 )
 from orchestrator.schemas import (
@@ -198,9 +200,13 @@ class RunContext:
         if cleaned == BLINDED_PATH_PLACEHOLDER:
             return True
         if is_remote_uri(cleaned):
-            return any(
-                isinstance(b, str) and b.strip() == cleaned for b in self.blinded_data_paths
-            )
+            cand_prefixes = set(remote_uri_prefixes(cleaned))
+            for b in self.blinded_data_paths:
+                if is_remote_uri(b):
+                    norm_b = normalize_remote_uri(str(b))
+                    if norm_b and norm_b in cand_prefixes:
+                        return True
+            return False
         cand = resolve_local_target(cleaned, self.repo_root)
         if cand is None:
             return False
@@ -213,13 +219,17 @@ class RunContext:
         return False
 
     def blinded_digests(self) -> list[str]:
-        """Return deduplicated SHA-256 hex digests of resolved local blinded targets."""
+        """Return deduplicated SHA-256 hex digests of resolved local paths & remote URIs."""
         digests: list[str] = []
         for b in self.blinded_data_paths:
-            resolved = resolve_local_target(b, self.repo_root)
-            if resolved is None:
+            if is_remote_uri(b):
+                target_str = normalize_remote_uri(str(b))
+            else:
+                resolved = resolve_local_target(b, self.repo_root)
+                target_str = str(resolved) if resolved is not None else None
+            if not target_str:
                 continue
-            digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()
+            digest = hashlib.sha256(target_str.encode("utf-8")).hexdigest()
             if digest not in digests:
                 digests.append(digest)
         return digests

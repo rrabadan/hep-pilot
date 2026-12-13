@@ -12,6 +12,7 @@ from orchestrator.state_machine import routing
 from orchestrator.state_machine.routing import (
     Amend,
     Approve,
+    AwaitingJob,
     Fail,
     FixInPlace,
     Halt,
@@ -71,6 +72,20 @@ def test_routing_module_has_no_io_or_context_imports() -> None:
 @pytest.mark.parametrize(
     ("case", "o_kw", "f_kw", "check"),
     [
+        # Row 0a/0b: Async job submission and budget
+        (
+            "row0a_job_budget_exhausted_fails",
+            {"job_submitted": True, "tier1": None},
+            {"jobs_used": 5, "max_jobs": 5},
+            lambda act: isinstance(act, Fail) and act.tag == "failed_max_jobs"
+            and "max_jobs_per_node (5)" in act.reason,
+        ),
+        (
+            "row0b_job_submitted_awaits",
+            {"job_submitted": True, "tier1": None},
+            {"jobs_used": 4, "max_jobs": 5},
+            lambda act: isinstance(act, AwaitingJob),
+        ),
         # Row 1: Tier-1 HALT_HUMAN_GATE
         (
             "row1_tier1_blinding_halt",

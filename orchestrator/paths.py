@@ -5,8 +5,10 @@ from __future__ import annotations
 import glob
 import itertools
 import os
+import posixpath
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 BLINDED_PATH_PLACEHOLDER = "<blinded>"
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
@@ -15,6 +17,33 @@ _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 def is_remote_uri(target: str | Path) -> bool:
     """Return True if `target` is a string with a URI scheme (e.g., `root://`, `s3://`)."""
     return isinstance(target, str) and bool(_URI_SCHEME_RE.match(target.strip()))
+
+
+def normalize_remote_uri(raw: str) -> str | None:
+    """Return canonical `scheme://netloc/path` (lowercase host, collapsed slashes), or None."""
+    if not is_remote_uri(raw):
+        return None
+    parsed = urlsplit(raw.strip())
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    collapsed = re.sub(r"/+", "/", parsed.path or "/")
+    if not collapsed.startswith("/"):
+        collapsed = "/" + collapsed
+    norm_path = posixpath.normpath(collapsed)
+    if not norm_path.startswith("/"):
+        norm_path = "/" + norm_path
+    return f"{scheme}://{netloc}{norm_path}"
+
+
+def remote_uri_prefixes(raw: str) -> list[str]:
+    """Return normalized remote URI and all ancestor path prefixes, most specific first."""
+    norm = normalize_remote_uri(raw)
+    if norm is None:
+        return []
+    parsed = urlsplit(norm)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    p = PurePosixPath(parsed.path)
+    return [f"{origin}{part}" for part in (p, *p.parents)]
 
 
 def resolve_local_target(raw: str | Path, base: Path) -> Path | None:

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+import yaml
 from pydantic import BaseModel, Field
 
 
@@ -252,3 +253,37 @@ def append_jsonl(entry: BaseModel, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry.model_dump(mode="json"), sort_keys=False) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Async Job Handoff (`phases/<node>/JOB_HANDLE.yaml`)
+# ---------------------------------------------------------------------------
+
+
+class JobHandle(BaseModel):
+    """Detached/async job handoff contract written by `hep-run`."""
+
+    backend: str = Field(default="local", min_length=1)
+    job_id: str = Field(..., min_length=1)
+    event_log: str = Field(..., min_length=1)
+    stdout_glob: str = ""
+    stderr_glob: str = ""
+    poll_interval_seconds: int = Field(default=120, ge=1)
+    max_wait_hours: float = Field(default=24.0, gt=0)
+    collect: str = ""
+    submitted_at: str = Field(default_factory=utc_now_iso)
+
+
+def load_job_handle(path: Path) -> JobHandle:
+    """Load and validate `JOB_HANDLE.yaml`."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return JobHandle.model_validate(raw)
+
+
+def save_job_handle(handle: JobHandle, path: Path) -> None:
+    """Serialize `JOB_HANDLE.yaml`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(handle.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -91,8 +92,14 @@ TicketRoutingOutcome = Literal["full_invalidation", "in_place", "noop", "unknown
 class RegressionHandler:
     """Regression-ticket routing, non-destructive snapshots, and downstream impact checks."""
 
-    def __init__(self, ctx: RunContext) -> None:
+    def __init__(
+        self,
+        ctx: RunContext,
+        *,
+        cancel_job: Callable[[str], None] | None = None,
+    ) -> None:
         self.ctx = ctx
+        self._cancel_job = cancel_job
 
     def snapshot_and_reset_nodes(
         self,
@@ -113,6 +120,9 @@ class RegressionHandler:
         skipped_all: list[str] = []
 
         for nid in node_ids:
+            n = plan.get_node(nid)
+            if n.status == NodeStatus.AWAITING_JOB and self._cancel_job is not None:
+                self._cancel_job(nid)
             phase_dir = self.ctx.workspace_dir / "phases" / nid
             if phase_dir.is_dir() and any(phase_dir.iterdir()):
                 skipped = _snapshot_phase(phase_dir, archive_dir / nid)
@@ -120,7 +130,6 @@ class RegressionHandler:
                 for stale in (phase_dir / f"REVIEW_{nid}.md", phase_dir / "smoke_test.log"):
                     stale.unlink(missing_ok=True)
             self.ctx.approved_gates.discard(nid)
-            n = plan.get_node(nid)
             n.status = NodeStatus.REGRESSED
             if nid == target_id and descendant_reason is None:
                 n.last_error = (

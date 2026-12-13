@@ -7,13 +7,14 @@ import sys
 import time
 from pathlib import Path
 
-from orchestrator.decision_gate import evaluate_tier1
+from orchestrator.decision_gate import _parse_iso_epoch, evaluate_tier1
 from orchestrator.harness_adapter import AgentResult, WorkspaceContext
 from orchestrator.schemas import (
     DagNode,
     DagPlan,
     DecisionLogEntry,
     GateDecision,
+    JobHandle,
     NodeStatus,
     parse_blinding_check,
     parse_regression_tickets,
@@ -22,9 +23,10 @@ from orchestrator.schemas import (
 from orchestrator.state_machine.amendment import count_spec_amendments
 from orchestrator.state_machine.context import RunContext, dedupe_existing_paths, truncate_inline
 from orchestrator.state_machine.executor import Executor
+from orchestrator.state_machine.jobs import JobHandler
 from orchestrator.state_machine.regression import latest_phase_snapshot, snapshot_text_files
 from orchestrator.state_machine.roles import RoleRunner
-from orchestrator.state_machine.routing import NodeFacts, Outcome, decide
+from orchestrator.state_machine.routing import Fail, NodeFacts, Outcome, decide
 
 
 def _now_fs_clock() -> float:
@@ -45,6 +47,7 @@ def _build_node_facts(
     *,
     is_inplace: bool,
     human_approved: bool = False,
+    jobs_used: int = 0,
 ) -> NodeFacts:
     topo = tuple(plan.topological_order())
     return NodeFacts(
@@ -59,16 +62,26 @@ def _build_node_facts(
         max_amendments=ctx.thresholds_config.guardrails.max_spec_amendments,
         topo=topo,
         unblinded_targets=frozenset(nid for nid in topo if plan.is_unblinded_node(nid)),
+        jobs_used=jobs_used,
+        max_jobs=ctx.thresholds_config.guardrails.max_jobs_per_node,
     )
 
 
 class NodeRunner:
     """Runs implementer, Tier-1 gate, and Tier-2 reviewer, then delegates routing to Executor."""
 
-    def __init__(self, ctx: RunContext, roles: RoleRunner, executor: Executor) -> None:
+    def __init__(
+        self,
+        ctx: RunContext,
+        roles: RoleRunner,
+        executor: Executor,
+        jobs: JobHandler,
+    ) -> None:
         self.ctx = ctx
         self.roles = roles
         self.executor = executor
+        self.jobs = jobs
+        self._attempt_starts: dict[str, float] = {}
 
     def last_decision_entry(self, node_id: str) -> dict[str, object] | None:
         """Return the last DECISION_LOG.jsonl entry for `node_id`, or None."""
@@ -120,13 +133,19 @@ class NodeRunner:
         dag_path: Path,
         spec_path: Path,
         tickets_path: Path,
+        collect_handle: JobHandle | None = None,
     ) -> None:
         """Execute implementer, Tier-1 gate, and Tier-2 reviewer, then apply `decide()`."""
         phase_dir = self.ctx.workspace_dir / "phases" / node.id
         phase_dir.mkdir(parents=True, exist_ok=True)
         self.executor.set_status(plan, node, NodeStatus.RUNNING, dag_path)
-        attempt = f" (attempt {node.retries + 1})" if node.retries > 0 else ""
-        self.ctx.emit_progress(f"[{node.id}] starting node '{node.name}'{attempt}")
+        if collect_handle is not None:
+            self.ctx.emit_progress(
+                f"[{node.id}] collecting finished job {collect_handle.job_id}"
+            )
+        else:
+            attempt = f" (attempt {node.retries + 1})" if node.retries > 0 else ""
+            self.ctx.emit_progress(f"[{node.id}] starting node '{node.name}'{attempt}")
 
         open_tickets = [
             t for t in parse_regression_tickets(tickets_path)
@@ -179,6 +198,24 @@ class NodeRunner:
                 "(DATA_PROFILE.md covers visible data only; start by checking "
                 "blinded schema and event counts.)"
             )
+        if collect_handle is not None:
+            relevant = dedupe_existing_paths([*relevant, phase_dir / "JOB_HANDLE.yaml"])
+            log_tail = self.jobs.fetch_logs(collect_handle)
+            collect_note = (
+                f"\nCollect instruction: {collect_handle.collect}"
+                if collect_handle.collect
+                else ""
+            )
+            impl_task_prompt += (
+                f"\nCollect turn for completed async job {collect_handle.job_id} "
+                f"(backend={collect_handle.backend}):{collect_note}\n"
+                "Verify outputs against METHODOLOGY_SPEC.md and finalize phase deliverables.\n"
+                f"Job log tail:\n{log_tail}"
+            )
+            attempt_started_at = self._recover_attempt_start(node.id, collect_handle, phase_dir)
+        else:
+            attempt_started_at = _now_fs_clock()
+
         impl_ctx = WorkspaceContext(
             goal=plan.goal,
             workspace_dir=self.ctx.workspace_dir,
@@ -191,19 +228,36 @@ class NodeRunner:
             retry_feedback=retry_feedback,
             metadata={"unblinded": True} if node_unblinded else {},
         )
-        attempt_started_at = _now_fs_clock()
         impl_res = self.roles.invoke("implementer", impl_ctx)
         self.ctx.check_budget()
 
-        # TODO(async-compute): Support `JOB_HANDLE.yaml` -> `awaiting_job` before Tier-1 gate.
+        pending = self.jobs.find_pending_handle(node.id, attempt_started_at=attempt_started_at)
+        apply_base = {
+            "plan": plan, "node": node, "dag_path": dag_path, "spec_path": spec_path,
+            "tickets_path": tickets_path, "phase_dir": phase_dir, "review_path": review_path,
+            "prev_snapshot": prev_snapshot, "impl_res": impl_res,
+        }
+        if pending is not None:
+            job_outcome = Outcome(job_submitted=True)
+            job_facts = _build_node_facts(
+                self.ctx, plan, node, spec_path, is_inplace=is_inplace,
+                jobs_used=self.jobs.jobs_used(node.id),
+            )
+            job_action = decide(job_outcome, job_facts)
+            if isinstance(job_action, Fail):
+                self.jobs.cancel_node(node.id)
+            else:
+                self._attempt_starts[node.id] = attempt_started_at
+            self.executor.apply(
+                job_action, outcome=job_outcome, rev_res=impl_res,
+                confidence=0.0, deliverable_paths=[], **apply_base,  # type: ignore[arg-type]
+            )
+            return
+
         self.executor.set_status(plan, node, NodeStatus.TIER1_GATE, dag_path)
         t1_eval = evaluate_tier1(
-            node=node,
-            agent_result=impl_res,
-            phase_dir=phase_dir,
-            mode=self.ctx.mode,
-            attempt_started_at=attempt_started_at,
-            enforce_deliverable_freshness=not is_inplace,
+            node=node, agent_result=impl_res, phase_dir=phase_dir, mode=self.ctx.mode,
+            attempt_started_at=attempt_started_at, enforce_deliverable_freshness=not is_inplace,
             is_unblinded=node_unblinded,
         )
         node.last_confidence = t1_eval.confidence
@@ -214,26 +268,13 @@ class NodeRunner:
 
         if t1_eval.decision in (GateDecision.RETRY, GateDecision.HALT_HUMAN_GATE):
             t1_outcome = Outcome(
-                tier1=t1_eval.decision,
-                tier1_findings=tuple(t1_eval.findings),
+                tier1=t1_eval.decision, tier1_findings=tuple(t1_eval.findings),
                 tier1_rationale=t1_eval.rationale,
             )
             t1_facts = _build_node_facts(self.ctx, plan, node, spec_path, is_inplace=is_inplace)
             self.executor.apply(
-                decide(t1_outcome, t1_facts),
-                plan=plan,
-                node=node,
-                dag_path=dag_path,
-                spec_path=spec_path,
-                tickets_path=tickets_path,
-                phase_dir=phase_dir,
-                review_path=review_path,
-                prev_snapshot=prev_snapshot,
-                outcome=t1_outcome,
-                rev_res=impl_res,
-                impl_res=impl_res,
-                confidence=t1_eval.confidence,
-                deliverable_paths=[],
+                decide(t1_outcome, t1_facts), outcome=t1_outcome, rev_res=impl_res,
+                confidence=t1_eval.confidence, deliverable_paths=[], **apply_base,  # type: ignore[arg-type]
             )
             return
 
@@ -329,21 +370,21 @@ class NodeRunner:
         )
         facts = _build_node_facts(self.ctx, plan, node, spec_path, is_inplace=is_inplace)
         self.executor.apply(
-            decide(outcome, facts),
-            plan=plan,
-            node=node,
-            dag_path=dag_path,
-            spec_path=spec_path,
-            tickets_path=tickets_path,
-            phase_dir=phase_dir,
-            review_path=review_path,
-            prev_snapshot=prev_snapshot,
-            outcome=outcome,
-            rev_res=rev_res,
-            impl_res=impl_res,
-            confidence=t1_eval.confidence,
-            deliverable_paths=deliverable_paths,
+            decide(outcome, facts), outcome=outcome, rev_res=rev_res,
+            confidence=t1_eval.confidence, deliverable_paths=deliverable_paths, **apply_base,  # type: ignore[arg-type]
         )
+
+    def _recover_attempt_start(
+        self, node_id: str, handle: JobHandle, phase_dir: Path
+    ) -> float:
+        saved = self._attempt_starts.pop(node_id, None)
+        if saved is not None:
+            return saved
+        submitted = _parse_iso_epoch(handle.submitted_at)
+        handle_path = phase_dir / "JOB_HANDLE.yaml"
+        mtime = handle_path.stat().st_mtime if handle_path.is_file() else time.time()
+        base = submitted if submitted is not None else mtime
+        return min(base - 1.0, mtime)
 
     def resume_post_review_approval(
         self,
