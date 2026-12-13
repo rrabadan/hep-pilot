@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.decision_gate import DecisionGate
+from orchestrator.decision_gate import evaluate_tier1
 from orchestrator.harness_adapter import AgentResult
 from orchestrator.schemas import DagNode, GateDecision, Tier1Config, load_thresholds_config
 from tests.conftest import REPO_ROOT
@@ -50,7 +50,6 @@ def test_tier1_checklist(
     tmp_path: Path, case: str, mode: str, fresh: bool,
     expected_dec: GateDecision, expected_conf: float, finding_sub: str | None,
 ) -> None:
-    gate = DecisionGate(Tier1Config())
     deliv = "dir_out" if case == "fail_empty_dir" else "out.json"
     if case == "pass_with_advisory":
         delivs = ["fit_results.json", "stat_validation.json"]
@@ -109,13 +108,13 @@ def test_tier1_checklist(
         )
         started = now - 1.0
 
-    ev = gate.evaluate(
+    ev = evaluate_tier1(
         node=node,
         agent_result=AgentResult(
             success=agent_ok, summary="ok",
             error=None if agent_ok else "err", citations=["core §1"],
         ),
-        phase_dir=tmp_path, methodology_excerpt="spec", mode=mode,
+        phase_dir=tmp_path, mode=mode,
         attempt_started_at=started, enforce_deliverable_freshness=fresh,
     )
     assert ev.decision == expected_dec and ev.confidence == expected_conf
@@ -130,29 +129,25 @@ def test_tier1_blinding_halt_and_legacy_config_compat(tmp_path: Path) -> None:
         "  require_tier2_review: true\n  evaluator: heuristic\n  gemini_model: gemini-2.5-flash\n"
         "  timeout_seconds: 45\n", encoding="utf-8",
     )
-    assert load_thresholds_config(legacy).tier1.timeout_seconds == 45
+    assert isinstance(load_thresholds_config(legacy).tier1, Tier1Config)
     cfg = load_thresholds_config(REPO_ROOT / "config" / "thresholds.yaml")
-    assert cfg.tier1.timeout_seconds == 60
+    assert cfg.guardrails.max_retries_per_node == 3
 
     _setup_passing_phase(tmp_path)
     (tmp_path / "commands.jsonl").write_text(
         json.dumps({"kind": "run", "exit_code": 2, "blinding_violation": True}) + "\n",
         encoding="utf-8",
     )
-    gate = DecisionGate(Tier1Config())
     node = DagNode(id="n1", name="N1", description="d", deliverables=["out.json"])
     res = AgentResult(success=True, summary="ok", citations=["core §1"])
 
-    ev_blind = gate.evaluate(
-        node=node, agent_result=res, phase_dir=tmp_path,
-        methodology_excerpt="spec", mode="autonomous",
+    ev_blind = evaluate_tier1(
+        node=node, agent_result=res, phase_dir=tmp_path, mode="autonomous",
     )
     assert ev_blind.decision == GateDecision.HALT_HUMAN_GATE
     assert ev_blind.findings == ["blinding_violation"]
 
-    ev_unblind = gate.evaluate(
-        node=node, agent_result=res, phase_dir=tmp_path,
-        methodology_excerpt="spec", mode="autonomous",
-        is_unblinded=True,
+    ev_unblind = evaluate_tier1(
+        node=node, agent_result=res, phase_dir=tmp_path, mode="autonomous", is_unblinded=True,
     )
     assert ev_unblind.decision == GateDecision.RETRY and ev_unblind.confidence == 0.0

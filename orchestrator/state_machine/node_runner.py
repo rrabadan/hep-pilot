@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from orchestrator.decision_gate import evaluate_tier1
 from orchestrator.harness_adapter import AgentResult, WorkspaceContext
 from orchestrator.schemas import (
     DagNode,
@@ -222,9 +223,8 @@ class NodeRunnerMixin:
         # TODO(async-compute): Support `JOB_HANDLE.yaml` -> `awaiting_job` before Tier-1 gate.
         node.status = NodeStatus.TIER1_GATE
         save_dag_plan(plan, dag_path)
-        t1_eval = self.ctx.decision_gate.evaluate(
-            node=node, agent_result=impl_res, phase_dir=phase_dir,
-            methodology_excerpt=methodology_text, mode=self.ctx.mode,
+        t1_eval = evaluate_tier1(
+            node=node, agent_result=impl_res, phase_dir=phase_dir, mode=self.ctx.mode,
             attempt_started_at=attempt_started_at, enforce_deliverable_freshness=not is_inplace,
             is_unblinded=node_unblinded,
         )

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from orchestrator.decision_gate import DecisionGate
 from orchestrator.environment import EnvironmentManager
 from orchestrator.harness_adapter import (
     MockHandler,
@@ -55,7 +54,6 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         mode: str = "autonomous",
         override_adapter: str | None = None,
         mock_handlers: dict[str, MockHandler] | None = None,
-        decision_gate: DecisionGate | None = None,
         mcp_client: McpToolClient | None = None,
         benchmark_defect: bool = False,
         command_str: str = "hep-pilot run",
@@ -71,7 +69,6 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
             mode=mode,
             override_adapter=override_adapter,
             mock_handlers=mock_handlers,
-            decision_gate=decision_gate,
             mcp_client=mcp_client,
             benchmark_defect=benchmark_defect,
             command_str=command_str,

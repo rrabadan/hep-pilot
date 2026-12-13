@@ -49,8 +49,6 @@ class Tier1Config(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    timeout_seconds: int = 60
-
 
 class GuardrailsConfig(BaseModel):
     """Deterministic orchestrator guardrails."""

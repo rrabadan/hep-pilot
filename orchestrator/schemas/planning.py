@@ -9,7 +9,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, model_validator
 
-from orchestrator.paths import BLINDED_PATH_PLACEHOLDER, local_dataset_bounds
+from orchestrator.paths import BLINDED_PATH_PLACEHOLDER, is_remote_uri, local_dataset_bounds
 
 # ---------------------------------------------------------------------------
 # Per-Analysis Input Manifest (`ANALYSIS_INPUT.yaml`) & Indexed Refs
@@ -60,6 +60,26 @@ class DatasetInput(BaseModel):
             self.blinded_view = stripped or None
         if self.blinded_view is not None and not self.blinded:
             raise ValueError("DatasetInput.blinded_view is only valid when blinded=True.")
+        if self.blinded:
+            cleaned = self.path.strip()
+            if (
+                cleaned != BLINDED_PATH_PLACEHOLDER
+                and not is_remote_uri(cleaned)
+                and not Path(cleaned).expanduser().is_absolute()
+            ):
+                raise ValueError(
+                    f"Blinded dataset path '{self.path}' must be an absolute path "
+                    "(or remote URI)."
+                )
+            if (
+                self.blinded_view is not None
+                and not is_remote_uri(self.blinded_view)
+                and not Path(self.blinded_view).expanduser().is_absolute()
+            ):
+                raise ValueError(
+                    f"Blinded view path '{self.blinded_view}' must be an absolute path "
+                    "(or remote URI)."
+                )
         return self
 
 

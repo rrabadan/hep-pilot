@@ -303,9 +303,15 @@ def test_p1a_blinding_schema_validation(tmp_path: Path) -> None:
             ],
         )
 
-    # 2. blinded_view without blinded=True is rejected
+    # 2. blinded_view without blinded=True is rejected; relative blinded paths are rejected
     with pytest.raises(ValueError, match="blinded=True"):
         DatasetInput(path="/tmp/mc.root", blinded=False, blinded_view="/tmp/sb.root")
+    with pytest.raises(ValueError, match="absolute"):
+        DatasetInput(path="data/sig.root", blinded=True)
+    with pytest.raises(ValueError, match="absolute"):
+        DatasetInput(path="/tmp/sig.root", blinded=True, blinded_view="data/sb.root")
+    assert DatasetInput(path="<blinded>", blinded=True).path == "<blinded>"
+    assert DatasetInput(path="root://eos.cern.ch//store/sig.root", blinded=True).blinded is True
 
     # 3. Blinded dataset sharing a directory with visible dataset or blinded_view is rejected
     shared = tmp_path / "shared"

@@ -13,7 +13,6 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from orchestrator.decision_gate import DecisionGate
 from orchestrator.harness_adapter import MockHandler
 from orchestrator.mcp_client import McpToolClient
 from orchestrator.paths import (
@@ -77,7 +76,6 @@ class RunContext:
         mode: str = "autonomous",
         override_adapter: str | None = None,
         mock_handlers: dict[str, MockHandler] | None = None,
-        decision_gate: DecisionGate | None = None,
         mcp_client: McpToolClient | None = None,
         benchmark_defect: bool = False,
         command_str: str = "hep-pilot run",
@@ -104,7 +102,6 @@ class RunContext:
             max_full_hash_bytes=max_full_hash_bytes,
         )
         self.transcript_logger = TranscriptLogger(self.workspace_dir)
-        self.decision_gate = decision_gate or DecisionGate(thresholds_config.tier1)
 
         self.data_paths: list[str | Path] = []
         self.blinded_data_paths: list[str | Path] = []
