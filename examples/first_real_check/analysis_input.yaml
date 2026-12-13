@@ -21,8 +21,17 @@ reference_repos:
     focus: ["selection", "mva classification"]
     notes: "<what to reuse from this repo>"
 
+datasets:
+  - path: "/ABS/PATH/TO/datasets/mc_norm.root"
+    tree: "DecayTree"
+    notes: "Simulation / normalisation sample"
+#  - path: "/ABS/PATH/TO/datasets/blinded_data.root"
+#    tree: "DecayTree"
+#    blinded: true
+#    blinded_view: "/ABS/PATH/TO/datasets/sideband.root"
+
 environment:
-  manager: pixi
+  manager: auto
   channels: [conda-forge]
   dependencies: ["python>=3.12,<3.14", "numpy", "scipy", "matplotlib", "pyyaml"]
   pypi_dependencies: ["uproot>=5", "awkward>=2", "hist"]
