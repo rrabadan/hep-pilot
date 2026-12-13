@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import glob
 import hashlib
-import itertools
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -17,8 +16,13 @@ from pathlib import Path
 from orchestrator.decision_gate import DecisionGate
 from orchestrator.harness_adapter import MockHandler
 from orchestrator.mcp_client import McpToolClient
-from orchestrator.schemas import (
+from orchestrator.paths import (
     BLINDED_PATH_PLACEHOLDER,
+    is_remote_uri,
+    local_dataset_bounds,
+    resolve_local_target,
+)
+from orchestrator.schemas import (
     DagPlan,
     HarnessesConfig,
     McpServersConfig,
@@ -31,7 +35,6 @@ from orchestrator.telemetry import (
     ProvenanceLogger,
     TelemetryManager,
     TranscriptLogger,
-    is_remote_uri,
 )
 
 
@@ -153,25 +156,6 @@ class RunContext:
         """True iff at least one blinded dataset target is registered."""
         return bool(self.blinded_data_paths)
 
-    def _resolve_target_path(self, target: str | Path) -> Path | None:
-        """Resolved local Path (or literal glob prefix) for `target`, or None for remote URIs."""
-        if is_remote_uri(target):
-            return None
-        if isinstance(target, str):
-            cleaned = target.strip()
-            if not cleaned or cleaned == BLINDED_PATH_PLACEHOLDER:
-                return None
-            if glob.has_magic(cleaned):
-                parts = Path(cleaned).expanduser().parts
-                literal = list(itertools.takewhile(lambda x: not glob.has_magic(x), parts))
-                if not literal:
-                    return None
-                p = Path(*literal)
-                return (p if p.is_absolute() else self.repo_root / p).resolve()
-            p = Path(cleaned).expanduser()
-            return (p if p.is_absolute() else self.repo_root / p).resolve()
-        return target.expanduser().resolve()
-
     def provenance_data_paths(self, *, include_blinded: bool = False) -> list[str | Path]:
         """Return registered dataset targets, optionally including blinded paths."""
         if include_blinded:
@@ -182,16 +166,9 @@ class RunContext:
         """Local folders holding the registered data targets (for agents' readable dirs)."""
         dirs: list[Path] = []
         for target in self.provenance_data_paths(include_blinded=include_blinded):
-            if isinstance(target, str):
-                if is_remote_uri(target):
-                    continue
-                parts = Path(target).parts  # a glob: keep its literal leading folders
-                literal = list(itertools.takewhile(lambda x: not glob.has_magic(x), parts))
-                path = Path(*literal) if literal else None
-            else:
-                path = target if target.is_dir() else target.parent
-            if path is not None and path.is_dir() and path not in dirs:
-                dirs.append(path)
+            bounds = local_dataset_bounds(target, self.repo_root)
+            if bounds is not None and bounds[1].is_dir() and bounds[1] not in dirs:
+                dirs.append(bounds[1])
         return dirs
 
     def register_data_target(
@@ -231,11 +208,11 @@ class RunContext:
             return any(
                 isinstance(b, str) and b.strip() == cleaned for b in self.blinded_data_paths
             )
-        cand = self._resolve_target_path(cleaned)
+        cand = resolve_local_target(cleaned, self.repo_root)
         if cand is None:
             return False
         for b in self.blinded_data_paths:
-            b_path = self._resolve_target_path(b)
+            b_path = resolve_local_target(b, self.repo_root)
             if b_path is None:
                 continue
             if cand == b_path or cand.is_relative_to(b_path) or b_path.is_relative_to(cand):
@@ -246,7 +223,7 @@ class RunContext:
         """Return deduplicated SHA-256 hex digests of resolved local blinded targets."""
         digests: list[str] = []
         for b in self.blinded_data_paths:
-            resolved = self._resolve_target_path(b)
+            resolved = resolve_local_target(b, self.repo_root)
             if resolved is None:
                 continue
             digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()

@@ -28,6 +28,7 @@ from opentelemetry.sdk.trace.export import (
     SpanExportResult,
 )
 
+from orchestrator.paths import is_remote_uri
 from orchestrator.schemas import DecisionLogEntry, ProvenanceEntry, append_jsonl
 
 
@@ -280,12 +281,6 @@ class TranscriptLogger:
 
 
 DEFAULT_MAX_FULL_HASH_BYTES: int = 64 * 1024 * 1024
-_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
-
-
-def is_remote_uri(target: str | Path) -> bool:
-    """Return True if `target` is a string with a URI scheme (e.g., `root://`, `s3://`)."""
-    return isinstance(target, str) and bool(_URI_SCHEME_RE.match(target.strip()))
 
 
 def sha256_file(path: Path) -> str:
