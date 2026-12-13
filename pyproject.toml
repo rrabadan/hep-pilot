@@ -7,7 +7,7 @@ name = "hep-pilot"
 version = "0.1.0"
 description = "Harness-Agnostic Autonomous High Energy Physics Analysis Framework"
 readme = "README.md"
-requires-python = ">=3.12,<3.14"
+requires-python = ">=3.11"
 dependencies = [
     "pyyaml>=6.0",
     "pydantic>=2.7",
@@ -35,7 +35,7 @@ pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
