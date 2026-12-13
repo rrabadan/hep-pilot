@@ -1,9 +1,5 @@
-# First real check: always run the Tier-2 reviewer (no Tier-1 auto-approve), tight caps.
+# First real check: tight caps.
 tier1:
-  auto_approve_threshold: 0.90
-  escalate_threshold: 0.50
-  require_tier2_review: true
-  evaluator: heuristic
   timeout_seconds: 60
 
 guardrails:

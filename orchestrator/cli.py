@@ -382,9 +382,8 @@ def validate_cmd(config_dir: Path, workspace: Path | None) -> None:
         },
         "role_mcp_bindings": role_mcp_bindings,
         "role_internal_subagents": role_internal_subagents,
-        "tier1_thresholds": {
-            "auto_approve": thresholds_cfg.tier1.auto_approve_threshold,
-            "escalate": thresholds_cfg.tier1.escalate_threshold,
+        "tier1": {
+            "timeout_seconds": thresholds_cfg.tier1.timeout_seconds,
         },
     }
     if workspace is not None and (workspace / "DAG_PLAN.yaml").exists():

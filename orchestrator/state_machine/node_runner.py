@@ -226,7 +226,6 @@ class NodeRunnerMixin:
             node=node, agent_result=impl_res, phase_dir=phase_dir,
             methodology_excerpt=methodology_text, mode=self.ctx.mode,
             attempt_started_at=attempt_started_at, enforce_deliverable_freshness=not is_inplace,
-            force_tier2_review=is_inplace or (self.ctx.blinding_active and not node_unblinded),
             is_unblinded=node_unblinded,
         )
         node.last_confidence = t1_eval.confidence
@@ -234,14 +233,6 @@ class NodeRunnerMixin:
             f"[{node.id}] Tier-1 gate: confidence={t1_eval.confidence:.2f} -> "
             f"{t1_eval.decision.value} ({truncate_inline(t1_eval.rationale, 120)})"
         )
-
-        if t1_eval.decision == GateDecision.AUTO_APPROVE:
-            self._approve_node(
-                plan=plan, node=node, dag_path=dag_path, phase_dir=phase_dir,
-                tickets_path=tickets_path, impl_res=impl_res, confidence=t1_eval.confidence,
-                tier2_verdict="auto_approved",
-            )
-            return
 
         if t1_eval.decision in (GateDecision.RETRY, GateDecision.HALT_HUMAN_GATE):
             t1_outcome = Outcome(

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 McpCategory = Literal["knowledgebase", "code_archaeology", "compute", "custom"]
 McpAccess = Literal["read_only", "read_write"]
@@ -45,13 +45,10 @@ class HarnessesConfig(BaseModel):
 
 
 class Tier1Config(BaseModel):
-    """Tier-1 Decision Gate thresholds & backend settings."""
+    """Tier-1 Decision Gate settings (unknown legacy keys ignored for compatibility)."""
 
-    auto_approve_threshold: float = 0.90
-    escalate_threshold: float = 0.50
-    require_tier2_review: bool = False
-    evaluator: Literal["heuristic", "gemini"] = "heuristic"
-    gemini_model: str = "gemini-2.5-flash"
+    model_config = ConfigDict(extra="ignore")
+
     timeout_seconds: int = 60
 
 

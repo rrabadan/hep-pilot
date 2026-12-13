@@ -202,7 +202,7 @@ def test_tier2_rejected_verdict_triggers_retry_and_passes_feedback(tmp_path: Pat
     plan = make_engine(
         ws,
         thresholds=ThresholdsConfig(
-            tier1=Tier1Config(require_tier2_review=True),
+            tier1=Tier1Config(),
             guardrails=GuardrailsConfig(max_retries_per_node=2),
         ),
         handlers={
@@ -264,7 +264,7 @@ def test_cross_phase_context_and_research_brief_handoffs(tmp_path: Path) -> None
         return AgentResult(success=True, summary="ok")
 
     plan = make_engine(
-        ws, thresholds=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        ws, thresholds=ThresholdsConfig(tier1=Tier1Config()),
         handlers={
             "lead_architect": arch_h, "sub_data_profiler": dp_h,
             "implementer": custom_impl, "adversarial_reviewer": custom_rev,
@@ -323,7 +323,7 @@ def test_transcripts_and_live_progress_logging(tmp_path: Path) -> None:
         return AgentResult(success=True, summary="approved", input_tokens=70, output_tokens=20)
 
     plan = make_engine(
-        ws, thresholds=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        ws, thresholds=ThresholdsConfig(tier1=Tier1Config()),
         progress=progress_lines.append,
         handlers={
             "lead_architect": arch_h, "sub_data_profiler": dp_h,
@@ -554,7 +554,7 @@ def test_p0_ticket_and_verdict_routing(
         return AgentResult(success=True, summary="approved")
 
     plan = make_engine(
-        ws, thresholds=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        ws, thresholds=ThresholdsConfig(tier1=Tier1Config()),
         handlers={"implementer": impl, "adversarial_reviewer": rev},
     ).run(goal="g", resume=True)
     assert plan is not None and plan.is_complete()
@@ -614,7 +614,7 @@ def test_p0_full_invalidation_preserves_scripts_resets_gate_and_rejects_noop(
         return AgentResult(success=True, summary="approved")
 
     thresh = ThresholdsConfig(
-        tier1=Tier1Config(require_tier2_review=True),
+        tier1=Tier1Config(),
         guardrails=GuardrailsConfig(max_retries_per_node=2),
     )
     handlers = {"implementer": impl, "adversarial_reviewer": rev}
@@ -719,7 +719,7 @@ def test_p0_inplace_rerun_comparison_and_downstream_impact(
         return AgentResult(success=True, summary="approved")
 
     plan = make_engine(
-        ws, thresholds=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        ws, thresholds=ThresholdsConfig(tier1=Tier1Config()),
         handlers={"implementer": impl, "adversarial_reviewer": rev},
     ).run(goal="g", resume=True)
     assert plan is not None and plan.is_complete()
@@ -797,7 +797,7 @@ def test_p1a_blinding_redaction_access_and_resume(tmp_path: Path) -> None:
         return AgentResult(success=True, summary="approved")
 
     eng = make_engine(
-        ws, thresholds=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        ws, thresholds=ThresholdsConfig(tier1=Tier1Config()),
         handlers={
             "lead_architect": plan_h, "sub_data_profiler": prof_h,
             "implementer": impl_h, "adversarial_reviewer": rev_h,
@@ -899,7 +899,7 @@ def test_p1a_blinding_guards(
         return AgentResult(success=True, summary="rev")
 
     plan = make_engine(
-        ws, thresholds=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        ws, thresholds=ThresholdsConfig(tier1=Tier1Config()),
         handlers={"implementer": impl_h, "adversarial_reviewer": rev_h},
     ).run(goal="g", analysis_input=manifest, resume=True)
     assert plan is not None and plan.get_node("a").status == expected_status
@@ -967,7 +967,7 @@ def test_p1a_unblinding_gate_freeze_retry_and_scoped_tickets(tmp_path: Path) -> 
 
     progress: list[str] = []
     eng = make_engine(
-        ws, thresholds=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        ws, thresholds=ThresholdsConfig(tier1=Tier1Config()),
         handlers={"implementer": impl_h, "adversarial_reviewer": rev_h}, progress=progress.append,
     )
     plan = eng.run(goal="g", analysis_input=manifest, resume=True)
@@ -1009,7 +1009,7 @@ def test_p1a_unblinding_gate_freeze_retry_and_scoped_tickets(tmp_path: Path) -> 
     eng_g = make_engine(
         ws_retry, mode="gated",
         thresholds=ThresholdsConfig(
-            tier1=Tier1Config(require_tier2_review=True),
+            tier1=Tier1Config(),
             guardrails=GuardrailsConfig(max_retries_per_node=2),
         ),
         handlers={
@@ -1090,7 +1090,7 @@ def test_p1a_spec_amendments_and_rollbacks(tmp_path: Path, case: str) -> None:
     eng = make_engine(
         ws, mode="gated" if case == "gated_halt_and_approve" else "autonomous",
         thresholds=ThresholdsConfig(
-            tier1=Tier1Config(require_tier2_review=True),
+            tier1=Tier1Config(),
             guardrails=GuardrailsConfig(max_retries_per_node=1, max_spec_amendments=3),
         ),
         handlers={"lead_architect": arch_h, "implementer": impl_h, "adversarial_reviewer": rev_h},
@@ -1244,7 +1244,7 @@ def test_p1a_post_unblinding_freeze_and_approve_resume(tmp_path: Path, trigger_k
         return AgentResult(success=True, summary="approved")
 
     eng = make_engine(
-        ws, thresholds=ThresholdsConfig(tier1=Tier1Config(require_tier2_review=True)),
+        ws, thresholds=ThresholdsConfig(tier1=Tier1Config()),
         handlers={"lead_architect": arch_h, "implementer": impl_h, "adversarial_reviewer": rev_h},
     )
     plan = eng.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})

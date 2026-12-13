@@ -13,7 +13,6 @@ from pydantic import BaseModel, Field, model_validator
 class GateDecision(str, Enum):
     """Routing outcomes produced by the Tier-1 Decision Gate."""
 
-    AUTO_APPROVE = "auto_approve"
     ESCALATE_TIER2 = "escalate_tier2"
     RETRY = "retry"
     HALT_HUMAN_GATE = "halt_human_gate"

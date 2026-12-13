@@ -413,7 +413,6 @@ print(f"Selected {{len(selected)}}/{{c_total}} events in [{{M_LOW}}, {{M_HIGH}}]
                     phase_dir / "smoke_test.log",
                 ],
                 citations=["core_cms_z_mumu_an §2 | Table 1", "repo:selection.py#L30-L43"],
-                metadata={"smoke_test_passed": True},
             )
 
         if ctx.node_id == "stat_fit":
@@ -484,7 +483,6 @@ print(f"Fit complete: mZ={{fit_results['fitted_mZ_gev']}} GeV, sideband={{len(si
                     phase_dir / "smoke_test.log",
                 ],
                 citations=["broad_pdg_z_boson §1 | Table 1", "core_cms_z_mumu_an §4 | Table 2"],
-                metadata={"smoke_test_passed": True},
             )
 
         if ctx.node_id == "final_plots":
@@ -550,7 +548,6 @@ print("Generated m_mumu_distribution.svg")
                     phase_dir / "smoke_test.log",
                 ],
                 citations=["core_cms_z_mumu_an §2 | Table 1"],
-                metadata={"smoke_test_passed": True},
             )
 
         return AgentResult(
