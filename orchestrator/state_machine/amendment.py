@@ -176,6 +176,7 @@ class AmendmentHandler:
             ),
             f"Amendment {next_n} ({node.id})",
         )
+        awaiting_ids = [n.id for n in plan.nodes if n.status == NodeStatus.AWAITING_JOB]
         self.ctx.provenance.commit_phase(
             node_id=f"amend_{node.id}",
             message=f"amend({node.id}): {amendment_title}",
@@ -183,6 +184,7 @@ class AmendmentHandler:
             data_paths=self.ctx.provenance_data_paths(include_blinded=False),
             command=self.ctx.command_str,
             status="amended",
+            exclude_phase_ids=awaiting_ids,
         )
         self.ctx.decision_logger.log(
             DecisionLogEntry(

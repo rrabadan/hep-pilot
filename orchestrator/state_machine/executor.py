@@ -388,7 +388,13 @@ class Executor:
                 tier2_verdict=tier2_verdict,
             )
         )
-        artifact_paths = sorted(p for p in phase_dir.rglob("*") if p.is_file())
+        artifact_paths = sorted(
+            p
+            for p in phase_dir.rglob("*")
+            if p.is_file()
+            and not (p.name.startswith("job_") and p.name.endswith((".log", ".exit.tmp")))
+        )
+        awaiting_ids = [n.id for n in plan.nodes if n.status == NodeStatus.AWAITING_JOB]
         self.ctx.provenance.commit_phase(
             node_id=node.id,
             message=f"phase({node.id}): approved ({tier2_verdict})",
@@ -396,6 +402,7 @@ class Executor:
             data_paths=self.ctx.provenance_data_paths(include_blinded=plan.is_unblinded_node(node.id)),
             command=self.ctx.command_str,
             status="approved",
+            exclude_phase_ids=awaiting_ids,
         )
         self.ctx.emit_progress(
             f"[{node.id}] APPROVED ({tier2_verdict}, confidence={confidence:.2f}, "

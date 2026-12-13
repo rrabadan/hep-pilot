@@ -35,6 +35,8 @@ DEFAULT_WORKSPACE_GITIGNORE = "\n".join(
         "# Orchestrator transient/runtime state",
         "/.invalidated/",
         "/logs/",
+        "phases/*/job_*.log",
+        "phases/*/job_*.exit.tmp",
         ".gemini/settings.json",
         "",
         "# Materialized analysis environment (manifest + lock at the root are tracked)",
@@ -88,7 +90,13 @@ class GitProvenanceManager:
             exclude.parent.mkdir(parents=True, exist_ok=True)
             existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
             present = set(existing.splitlines())
-            missing = [p for p in ("/logs/", *ENV_GIT_EXCLUDES) if p not in present]
+            excludes = (
+                "/logs/",
+                "phases/*/job_*.log",
+                "phases/*/job_*.exit.tmp",
+                *ENV_GIT_EXCLUDES,
+            )
+            missing = [p for p in excludes if p not in present]
             if missing:
                 with exclude.open("a", encoding="utf-8") as fh:
                     if existing and not existing.endswith("\n"):
@@ -106,14 +114,13 @@ class GitProvenanceManager:
         data_paths: Sequence[str | Path] | None,
         command: str,
         status: str,
+        exclude_phase_ids: Sequence[str] = (),
     ) -> str:
         self.ensure_repo()
-        subprocess.run(
-            ["git", "-C", str(self.workspace_dir), "add", "-A"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        add_cmd = ["git", "-C", str(self.workspace_dir), "add", "-A"]
+        if exclude_phase_ids:
+            add_cmd.extend(["--", ".", *(f":(exclude)phases/{pid}" for pid in exclude_phase_ids)])
+        subprocess.run(add_cmd, capture_output=True, text=True, check=True)
         diff = subprocess.run(
             ["git", "-C", str(self.workspace_dir), "diff", "--cached", "--quiet"],
             capture_output=True,

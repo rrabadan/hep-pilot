@@ -200,7 +200,7 @@ class NodeRunner:
             )
         if collect_handle is not None:
             relevant = dedupe_existing_paths([*relevant, phase_dir / "JOB_HANDLE.yaml"])
-            log_tail = self.jobs.fetch_logs(collect_handle)
+            log_tail = self.jobs.fetch_logs(node.id, collect_handle)
             collect_note = (
                 f"\nCollect instruction: {collect_handle.collect}"
                 if collect_handle.collect

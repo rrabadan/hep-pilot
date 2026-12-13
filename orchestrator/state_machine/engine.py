@@ -362,7 +362,7 @@ class OrchestratorEngine:
                         tier2_verdict=verdict,
                     )
                 )
-                log_tail = self.jobs.fetch_logs(handle)
+                log_tail = self.jobs.fetch_logs(node.id, handle)
                 reason = f"{res.summary}\n--- job log tail ---\n{log_tail}"
 
             phase_dir = self.ctx.workspace_dir / "phases" / node.id

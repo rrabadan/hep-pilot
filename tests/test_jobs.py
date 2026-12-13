@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -27,7 +28,7 @@ from orchestrator.schemas import (
     load_job_handle,
     save_job_handle,
 )
-from orchestrator.state_machine.jobs import LocalJobBackend, _pid_is_alive
+from orchestrator.state_machine.jobs import LocalJobBackend, _pid_is_alive, _resolve_phase_path
 from tests.conftest import make_engine, make_plan, write_review, write_ticket
 
 
@@ -187,6 +188,12 @@ def test_engine_awaiting_job_overlap_gate_halt_and_collect(tmp_path: Path) -> No
     assert halted_plan.get_node("toys").status == NodeStatus.AWAITING_JOB
     handle = load_job_handle(ws / "phases" / "toys" / "JOB_HANDLE.yaml")
     assert _pid_is_alive(int(handle.job_id))
+    # Approving `prep` while `toys` is AWAITING_JOB must NOT commit anything under phases/toys/.
+    ls_during = subprocess.run(
+        ["git", "-C", str(ws), "ls-files"], capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    assert "phases/prep/prep.json" in ls_during
+    assert not any(p.startswith("phases/toys/") for p in ls_during)
 
     # Release the detached job, then resume and approve the gate.
     resume_gate.write_text("go", encoding="utf-8")
@@ -198,6 +205,11 @@ def test_engine_awaiting_job_overlap_gate_halt_and_collect(tmp_path: Path) -> No
     assert final_plan is not None and final_plan.is_complete()
     # Submit + single collect turn; consumed handle did NOT re-trigger AWAITING_JOB.
     assert calls["toys"] == 2
+    ls_after = subprocess.run(
+        ["git", "-C", str(ws), "ls-files"], capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    assert "phases/toys/toys.json" in ls_after
+    assert not any(p.startswith("phases/toys/job_") and p.endswith(".log") for p in ls_after)
     cmd_lines = (ws / "phases" / "toys" / "commands.jsonl").read_text(encoding="utf-8").splitlines()
     cmd_kinds = [json.loads(line)["kind"] for line in cmd_lines]
     assert cmd_kinds == ["run_detached", "run_detached_done"]
@@ -370,15 +382,94 @@ def test_invalidation_cancels_awaiting_job_process_group(tmp_path: Path) -> None
     # LocalJobBackend.cancel skips signaling when .exit already exists.
     done_exit = ws / "phases" / "a" / "already.exit"
     done_exit.write_text("0\n", encoding="utf-8")
-    LocalJobBackend().cancel(
+    assert LocalJobBackend().cancel(
         JobHandle(
             backend="local",
             job_id=str(os.getpid()),
-            event_log=str(done_exit),
+            event_log="phases/a/already.exit",
             stdout_glob="",
         ),
         ws,
+        "a",
     )
+
+
+def test_tampered_job_handle_paths_and_non_wrapper_cancel_refused(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    (ws / "phases" / "n1").mkdir(parents=True)
+    (ws / "phases" / "n2").mkdir(parents=True)
+    (ws / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
+    fake_zero = ws / "fake_zero.exit"
+    fake_zero.write_text("0\n", encoding="utf-8")
+
+    # _resolve_phase_path enforces workspace/phases/<node>/ containment.
+    assert _resolve_phase_path(ws, "n1", "phases/n1/job_1.exit") is not None
+    for bad_path in ("", "/etc/passwd", "../secret.txt", "phases/n2/other.exit", "phases/n1"):
+        assert _resolve_phase_path(ws, "n1", bad_path) is None
+
+    # Finding 2: tampered JOB_HANDLE.yaml paths are ignored in favor of commands.jsonl record.
+    gate_file = ws / "phases" / "n1" / "stop_gate"
+    child_code = (
+        f"import pathlib, time; g = pathlib.Path({str(gate_file)!r}); "
+        "t = time.monotonic() + 5.0\n"
+        "while not g.exists() and time.monotonic() < t: time.sleep(0.02)"
+    )
+    res = _run_detach_cli(ws, "n1", [sys.executable, "-c", child_code])
+    assert res.exit_code == 0, res.output
+    real_handle = load_job_handle(ws / "phases" / "n1" / "JOB_HANDLE.yaml")
+    tampered = real_handle.model_copy(
+        update={"event_log": "../../fake_zero.exit", "stdout_glob": "**/*"}
+    )
+    save_job_handle(tampered, ws / "phases" / "n1" / "JOB_HANDLE.yaml")
+
+    msgs: list[str] = []
+    eng = make_engine(ws, progress=msgs.append)
+    try:
+        trusted, poll_res, timed_out = eng.jobs.poll_node("n1")
+        assert timed_out is False and poll_res.state == "running"
+        assert trusted is not None and trusted.event_log == real_handle.event_log
+        logs = eng.jobs.fetch_logs("n1", trusted)
+        assert "TOP_SECRET" not in logs
+    finally:
+        gate_file.write_text("go", encoding="utf-8")
+        _wait_until((ws / real_handle.event_log).is_file)
+
+    # Finding 3: forged commands.jsonl + handle pointing to a non-wrapper process is refused.
+    decoy = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True
+    )
+    try:
+        decoy_exit = "phases/n2/forged.exit"
+        (ws / "phases" / "n2" / "commands.jsonl").write_text(
+            json.dumps(
+                {
+                    "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+                    "kind": "run_detached",
+                    "node_id": "n2",
+                    "backend": "local",
+                    "job_id": str(decoy.pid),
+                    "event_log": decoy_exit,
+                    "stdout_glob": "",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        save_job_handle(
+            JobHandle(
+                backend="local",
+                job_id=str(decoy.pid),
+                event_log=decoy_exit,
+                stdout_glob="",
+            ),
+            ws / "phases" / "n2" / "JOB_HANDLE.yaml",
+        )
+        eng.jobs.cancel_node("n2")
+        assert _pid_is_alive(decoy.pid)
+        assert any("refusing cancel()" in m and "wrapper" in m for m in msgs)
+    finally:
+        decoy.terminate()
+        decoy.wait(timeout=3)
 
 
 def test_blinded_remote_uri_prefix_and_aliases_guard(tmp_path: Path) -> None:
