@@ -29,7 +29,11 @@ from orchestrator.schemas import (
     McpServersConfig,
     ThresholdsConfig,
 )
-from orchestrator.state_machine.provenance import GitProvenanceManager
+from orchestrator.state_machine.provenance import (
+    GitProvenanceManager,
+    probe_cli_version,
+    resolve_harness_versions,
+)
 from orchestrator.telemetry import (
     DEFAULT_MAX_FULL_HASH_BYTES,
     DecisionLogger,
@@ -97,11 +101,14 @@ class RunContext:
         self.benchmark_defect = benchmark_defect
         self.command_str = command_str
 
+        self._harness_versions: dict[str, str] | None = None
         self.decision_logger = DecisionLogger(self.workspace_dir)
         self.provenance = GitProvenanceManager(
             self.workspace_dir,
             ProvenanceLogger(self.workspace_dir),
             max_full_hash_bytes=max_full_hash_bytes,
+            repo_root=self.repo_root,
+            harness_versions=self.harness_versions,
         )
         self.transcript_logger = TranscriptLogger(self.workspace_dir)
 
@@ -113,6 +120,27 @@ class RunContext:
         self._progress_lock = threading.Lock()
         self._cost_lock = threading.Lock()
         self._total_cost_usd = 0.0
+
+    # -- version metadata -------------------------------------------------------------------
+    def harness_versions(self) -> dict[str, str]:
+        """Cached map of `{cli_command: version_string}` for active non-mock harnesses."""
+        if self._harness_versions is None:
+            self._harness_versions = resolve_harness_versions(
+                self.harnesses_config, self.override_adapter
+            )
+        return dict(self._harness_versions)
+
+    def harness_version_for(self, adapter_name: str, command: str) -> str:
+        """Return cached version string for a turn's adapter/command."""
+        if adapter_name == "mock":
+            return "mock"
+        versions = self.harness_versions()
+        if command not in versions:
+            if self._harness_versions is None:
+                self._harness_versions = {}
+            self._harness_versions[command] = probe_cli_version(command)
+            return self._harness_versions[command]
+        return versions[command]
 
     # -- progress ---------------------------------------------------------------------------
     def emit_progress(self, message: str) -> None:

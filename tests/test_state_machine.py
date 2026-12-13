@@ -1,6 +1,8 @@
 import base64
+import importlib.metadata
 import json
 import os
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -19,11 +21,13 @@ from orchestrator.schemas import (
     DagPlan,
     DatasetInput,
     GuardrailsConfig,
+    HarnessesConfig,
     McpServerConfig,
     McpServersConfig,
     NodeStatus,
     ReferenceDocument,
     ReferenceSpec,
+    RoleHarnessConfig,
     ThresholdsConfig,
     Tier1Config,
     load_analysis_input,
@@ -37,6 +41,10 @@ from orchestrator.state_machine import regression as reg_mod
 from orchestrator.state_machine.amendment import count_spec_amendments, validate_spec_amendment
 from orchestrator.state_machine.context import RunContext
 from orchestrator.state_machine.prepare import write_library_catalog
+from orchestrator.state_machine.provenance import (
+    resolve_harness_versions,
+    resolve_orchestrator_version,
+)
 from orchestrator.state_machine.research import _blocked_outputs, _finished_turns
 from orchestrator.telemetry import ProvenanceLogger, sha256_file
 from tests.conftest import (
@@ -1171,3 +1179,149 @@ def test_p1a_post_unblinding_amendment_freeze_and_approve(tmp_path: Path) -> Non
     plan2 = eng.run(goal="g", analysis_input=manifest, resume=True, approved_gates={"unblind"})
     assert plan2 is not None and plan2.is_complete() and rev_unblind == 2
     assert "## Amendment 1 (unblind)" in (ws / "METHODOLOGY_SPEC.md").read_text(encoding="utf-8")
+
+
+def test_early_git_init_and_idempotent_init_commit(tmp_path: Path) -> None:
+    ws, vis_dir, blind_dir = tmp_path / "ws", tmp_path / "vis", tmp_path / "blind"
+    vis_dir.mkdir()
+    blind_dir.mkdir()
+    mc_file = vis_dir / "mc.root"
+    sig_file = blind_dir / "sig_secret.root"
+    mc_file.write_bytes(b"mc")
+    sig_file.write_bytes(b"sig")
+    manifest = AnalysisInput(
+        analysis_name="repro_test",
+        goal="Measure g",
+        datasets=[
+            DatasetInput(path=str(mc_file), blinded=False),
+            DatasetInput(path=str(sig_file), blinded=True),
+        ],
+    )
+    arch_h, dp_h = _minimal_planning_handlers(
+        ws, [DagNode(id="sel", name="Sel", description="S", deliverables=["sel.json"])]
+    )
+    eng = make_engine(ws, handlers={"lead_architect": arch_h, "sub_data_profiler": dp_h})
+    assert eng.run(goal="Measure g", analysis_input=manifest, stop_after="plan") is None
+
+    assert (ws / ".git").is_dir()
+    log_subjects = subprocess.run(
+        ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    assert log_subjects == ["init: workspace manifest and environment"]
+    git_patch = subprocess.run(
+        ["git", "-C", str(ws), "log", "-p"], capture_output=True, text=True, check=True,
+    ).stdout
+    assert "sig_secret.root" not in git_patch
+
+    prov = [
+        json.loads(ln)
+        for ln in (ws / "provenance.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(prov) == 1
+    assert prov[0]["node_id"] == "init" and prov[0]["status"] == "initialized"
+    assert prov[0]["orchestrator_version"] and prov[0]["harness_versions"] == {}
+
+    plan = eng.run(goal="Measure g", analysis_input=manifest, resume=True, planning_only=True)
+    assert plan is not None
+    log_after = subprocess.run(
+        ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    assert log_after.count("init: workspace manifest and environment") == 1
+    assert any(s.startswith("planning:") for s in log_after)
+    assert any(
+        "harness_version: mock" in p.read_text(encoding="utf-8")
+        for p in (ws / "logs").glob("*.log")
+    )
+
+
+def test_orchestrator_and_harness_versions_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for cmd in (
+        ["git", "init", "-q", str(repo)],
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+         "commit", "--allow-empty", "-q", "-m", "init"],
+    ):
+        subprocess.run(cmd, check=True, capture_output=True)
+    (repo / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "tracked.py"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+         "commit", "-q", "-m", "add tracked"],
+        check=True,
+        capture_output=True,
+    )
+    sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert len(sha) == 40
+    assert resolve_orchestrator_version(repo) == sha
+
+    (repo / "tracked.py").write_text("x = 2\n", encoding="utf-8")
+    assert resolve_orchestrator_version(repo) == f"{sha}-dirty"
+
+    no_git = tmp_path / "no_git"
+    no_git.mkdir()
+
+    def _missing_pkg(_name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError(_name)
+
+    monkeypatch.setattr(importlib.metadata, "version", _missing_pkg)
+    assert resolve_orchestrator_version(no_git) == "unknown"
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "0.9.1")
+    assert resolve_orchestrator_version(no_git) == "0.9.1"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_cli = bin_dir / "my-claude"
+    fake_cli.write_text("#!/usr/bin/env bash\necho 'claude 2.3.4 (test)'\n", encoding="utf-8")
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    hcfg = HarnessesConfig(
+        roles={
+            "lead_architect": RoleHarnessConfig(adapter="claude_code", command="my-claude"),
+            "implementer": RoleHarnessConfig(adapter="generic_cli", command="missing-cli-bin"),
+        }
+    )
+    assert resolve_harness_versions(hcfg, override_adapter="mock") == {}
+    assert resolve_harness_versions(hcfg) == {
+        "missing-cli-bin": "unknown",
+        "my-claude": "claude 2.3.4 (test)",
+    }
+
+    ws = tmp_path / "ws"
+    rc = RunContext(
+        repo_root=repo,
+        workspace_dir=ws,
+        harnesses_config=hcfg,
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=McpServersConfig(),
+    )
+    (ws / "out.json").write_text("{}", encoding="utf-8")
+    rc.provenance.commit_phase(
+        node_id="n1",
+        message="phase n1",
+        artifact_paths=[ws / "out.json"],
+        data_paths=[],
+        command="hep-pilot run",
+        status="approved",
+    )
+    entry = json.loads((ws / "provenance.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert entry["orchestrator_version"] == f"{sha}-dirty"
+    assert entry["harness_versions"] == {
+        "missing-cli-bin": "unknown",
+        "my-claude": "claude 2.3.4 (test)",
+    }
+    log_p = rc.transcript_logger.write_turn(
+        node_id="n1",
+        role_name="lead_architect",
+        adapter_name="claude_code",
+        model="sonnet",
+        harness_version=rc.harness_version_for("claude_code", "my-claude"),
+        success=True,
+        summary="ok",
+    )
+    assert "harness_version: claude 2.3.4 (test)" in log_p.read_text(encoding="utf-8")

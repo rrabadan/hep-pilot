@@ -13,6 +13,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from orchestrator.schemas import EnvironmentSpec
 
@@ -52,6 +53,27 @@ def detect_manager(workspace_dir: Path) -> str | None:
     return None
 
 
+def resolve_manager(
+    workspace_dir: Path, spec: EnvironmentSpec, *, is_mock: bool = False
+) -> Literal["pixi", "uv", "none"]:
+    """Resolve `auto` -> existing manifest -> `none` (mock) -> `pixi` -> `uv`."""
+    if spec.manager != "auto":
+        return spec.manager
+    existing = detect_manager(workspace_dir)
+    if existing in ("pixi", "uv"):
+        return existing  # type: ignore[return-value]
+    if is_mock:
+        return "none"
+    if shutil.which("pixi") is not None:
+        return "pixi"
+    if shutil.which("uv") is not None:
+        return "uv"
+    raise WorkspaceEnvironmentError(
+        "environment.manager='auto' but neither 'pixi' nor 'uv' is on PATH. "
+        "Install pixi or uv, or set `environment.manager: none` explicitly."
+    )
+
+
 def lock_hash_for(workspace_dir: Path) -> str | None:
     """SHA-256 of the environment lock file, or None if the workspace has no locked env."""
     manager = detect_manager(workspace_dir)
@@ -81,17 +103,29 @@ def _split_requirement(req: str) -> tuple[str, str]:
 class EnvironmentManager:
     """Creates, locks, and describes the workspace root."""
 
-    def __init__(self, workspace_dir: Path, spec: EnvironmentSpec) -> None:
+    def __init__(
+        self, workspace_dir: Path, spec: EnvironmentSpec, *, is_mock: bool = False
+    ) -> None:
         self.workspace_dir = workspace_dir
         self.spec = spec
+        self._is_mock = is_mock
+        self._resolved: Literal["pixi", "uv", "none"] | None = None
+
+    @property
+    def resolved_manager(self) -> Literal["pixi", "uv", "none"]:
+        if self._resolved is None:
+            self._resolved = resolve_manager(
+                self.workspace_dir, self.spec, is_mock=self._is_mock
+            )
+        return self._resolved
 
     @property
     def enabled(self) -> bool:
-        return self.spec.manager != "none"
+        return self.resolved_manager != "none"
 
     @property
     def backend(self) -> _Backend:
-        return _BACKENDS[self.spec.manager]
+        return _BACKENDS[self.resolved_manager]
 
     @property
     def manifest_path(self) -> Path:
@@ -100,7 +134,7 @@ class EnvironmentManager:
     def render_manifest(self) -> str:
         """Initial manifest text derived from the spec (only written if none exists)."""
         name = self.workspace_dir.resolve().name or "analysis"
-        if self.spec.manager == "pixi":
+        if self.resolved_manager == "pixi":
             plat = _PIXI_PLATFORMS.get((platform.system(), platform.machine()), "linux-64")
             lines = [
                 "[workspace]",
@@ -125,12 +159,28 @@ class EnvironmentManager:
                         lines.append(f'{pkg} = "{ver}"')
             return "\n".join(lines) + "\n"
 
+        python_req = ">=3.12"
+        non_python: list[str] = []
+        for dep in self.spec.dependencies:
+            pkg, ver = _split_requirement(dep)
+            if pkg.lower() == "python":
+                if ver != "*":
+                    python_req = ver
+            else:
+                non_python.append(dep)
+        if non_python:
+            raise WorkspaceEnvironmentError(
+                f"environment.manager='uv' does not support conda/system dependencies "
+                f"{non_python}; move Python packages to `pypi_dependencies` or set "
+                "`environment.manager: pixi`."
+            )
+
         deps = [*self.spec.pypi_dependencies]
         lines = [
             "[project]",
             f'name = "{name.lower().replace(" ", "-")}-env"',
             'version = "0.0.0"',
-            'requires-python = ">=3.12"',
+            f'requires-python = "{python_req}"',
             f"dependencies = [{_quote(deps)}]",
             "",
             "[tool.uv]",
@@ -143,7 +193,7 @@ class EnvironmentManager:
         binary = self.backend.binary
         if shutil.which(binary) is None:
             raise WorkspaceEnvironmentError(
-                f"environment.manager='{self.spec.manager}' but '{binary}' is not on PATH."
+                f"environment.manager='{self.resolved_manager}' but '{binary}' is not on PATH."
             )
 
     def bootstrap(self, *, timeout_seconds: int = 1800) -> str | None:
@@ -160,7 +210,7 @@ class EnvironmentManager:
         if not self.manifest_path.exists():
             self.manifest_path.write_text(self.render_manifest(), encoding="utf-8")
 
-        if self.spec.manager == "pixi":
+        if self.resolved_manager == "pixi":
             cmd = [binary, "install", "--manifest-path", str(self.manifest_path)]
             cwd = self.workspace_dir
         else:

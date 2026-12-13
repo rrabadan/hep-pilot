@@ -244,6 +244,8 @@ class ProvenanceEntry(BaseModel):
     data_hashes: dict[str, str] = Field(default_factory=dict)
     artifact_hashes: dict[str, str] = Field(default_factory=dict)
     env_lock_hash: str | None = None
+    orchestrator_version: str | None = None
+    harness_versions: dict[str, str] = Field(default_factory=dict)
     command: str
     status: str
 

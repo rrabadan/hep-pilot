@@ -138,6 +138,7 @@ class RoleRunner:
         )
         adapter = self._adapter_for(role_name)
         adapter_name = self.ctx.override_adapter or adapter.config.adapter
+        harness_version = self.ctx.harness_version_for(adapter_name, adapter.config.command)
         role_prompt = self._load_role_prompt(role_name)
         skills = self._allowed_skills_for(role_name)
         mcps = self.mcp_for(role_name)
@@ -153,6 +154,7 @@ class RoleRunner:
                 role_name=role_name,
                 adapter_name=adapter_name,
                 model=model,
+                harness_version=harness_version,
                 success=False,
                 summary=f"Unhandled {exc.__class__.__name__}: {exc}",
                 error=f"{exc.__class__.__name__}: {exc}",
@@ -170,6 +172,7 @@ class RoleRunner:
             role_name=role_name,
             adapter_name=adapter_name,
             model=model,
+            harness_version=harness_version,
             success=res.success,
             summary=res.summary,
             raw_output=res.raw_output,

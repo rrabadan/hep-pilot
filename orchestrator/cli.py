@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import click
@@ -42,6 +43,17 @@ def main() -> None:
 
 def _inside(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
+
+
+def _default_workspace_for(analysis_name: str) -> Path:
+    """Derive `workspace/<slug>` from `analysis_name`, rejecting unsafe/empty names."""
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", analysis_name.strip()).strip("._")
+    if not slug or slug in (".", ".."):
+        raise click.UsageError(
+            f"Cannot derive workspace directory from analysis_name {analysis_name!r}; "
+            "pass --workspace explicitly."
+        )
+    return Path("workspace") / slug
 
 
 def _check_agent_access(
@@ -102,9 +114,11 @@ def _check_agent_access(
 @click.option(
     "--workspace",
     type=click.Path(path_type=Path),
-    default=Path("workspace"),
-    show_default=True,
-    help="Per-analysis git-tracked workspace directory.",
+    default=None,
+    help=(
+        "Per-analysis git-tracked workspace directory "
+        "(default: workspace/<analysis_name> with --input, else workspace)."
+    ),
 )
 @click.option(
     "--harnesses",
@@ -175,7 +189,7 @@ def run_cmd(
     goal: str | None,
     input_path: Path | None,
     mode: str,
-    workspace: Path,
+    workspace: Path | None,
     harnesses: Path | None,
     thresholds: Path | None,
     mcp_config: Path | None,
@@ -190,6 +204,12 @@ def run_cmd(
 ) -> None:
     """Run Planning research and the deterministic DAG execution loop."""
     analysis_input = load_analysis_input(input_path) if input_path is not None else None
+    if workspace is None:
+        workspace = (
+            _default_workspace_for(analysis_input.analysis_name)
+            if analysis_input is not None
+            else Path("workspace")
+        )
     snapshot = workspace / "ANALYSIS_INPUT.yaml"
     if analysis_input is None and resume and snapshot.is_file():
         analysis_input = load_analysis_input(snapshot)  # resume without --input: reuse the snapshot
@@ -269,10 +289,11 @@ def run_cmd(
             ds.blinded for ds in (analysis_input.datasets if analysis_input else [])
         )
         input_hint = " --input <ANALYSIS_INPUT.yaml>" if needs_input else ""
+        ws_hint = f" --workspace {workspace}" if workspace != Path("workspace") else ""
         click.echo(
             f"Run paused intentionally at human/unblinding gate ({ids}). "
             f"Resume with: hep-pilot run --resume --approve-gate {halted_nodes[0].id}"
-            f"{input_hint}",
+            f"{ws_hint}{input_hint}",
             err=True,
         )
 

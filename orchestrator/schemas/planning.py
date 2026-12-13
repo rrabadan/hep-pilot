@@ -96,9 +96,9 @@ class DatasetInput(BaseModel):
 
 
 class EnvironmentSpec(BaseModel):
-    """Per-analysis runtime environment (`workspace/env/`), bootstrapped in Planning."""
+    """Per-analysis runtime environment (workspace root), bootstrapped before execution."""
 
-    manager: Literal["none", "pixi", "uv"] = "none"
+    manager: Literal["auto", "pixi", "uv", "none"] = "auto"
     channels: list[str] = Field(default_factory=lambda: ["conda-forge"])
     dependencies: list[str] = Field(default_factory=lambda: ["python>=3.12,<3.14"])
     pypi_dependencies: list[str] = Field(default_factory=list)
