@@ -16,7 +16,6 @@ from orchestrator.schemas import (
     AnalysisInput,
     DagNode,
     DagPlan,
-    DecisionLogEntry,
     HarnessesConfig,
     McpServersConfig,
     NodeStatus,
@@ -29,7 +28,11 @@ from orchestrator.schemas import (
     save_dag_plan,
 )
 from orchestrator.state_machine.context import RunContext
-from orchestrator.state_machine.node_runner import _POST_REVIEW_HALT_VERDICTS, NodeRunnerMixin
+from orchestrator.state_machine.node_runner import (
+    _POST_REVIEW_HALT_VERDICTS,
+    NodeRunnerMixin,
+    _halt,
+)
 from orchestrator.state_machine.planning import PlanningRunner
 from orchestrator.state_machine.regression import RegressionMixin
 from orchestrator.state_machine.roles import RoleRunner
@@ -315,18 +318,17 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 and (self.ctx.mode == "gated" or node.requires_unblinded_data)
                 and node.id not in self.ctx.approved_gates
             ):
-                node.status = NodeStatus.HALTED_HUMAN_GATE
-                save_dag_plan(plan, dag_path)
                 halt_summary = self._build_gate_halt_summary(plan, node, tickets_path)
-                self.ctx.decision_logger.log(
-                    DecisionLogEntry(
-                        node_id=node.id,
-                        agent_role="orchestrator",
-                        proposal=halt_summary,
-                        tier2_verdict="halted_human_gate",
-                    )
+                _halt(
+                    self.ctx,
+                    plan,
+                    node,
+                    dag_path,
+                    tag="halted_human_gate",
+                    reason=None,
+                    agent_role="orchestrator",
+                    proposal=halt_summary,
                 )
-                self.ctx.emit_progress(halt_summary)
                 return plan
 
             self._execute_single_node(

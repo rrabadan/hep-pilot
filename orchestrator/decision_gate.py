@@ -10,7 +10,6 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +17,7 @@ import httpx
 
 from orchestrator.blocked import brief_is_blocked
 from orchestrator.harness_adapter import AgentResult
-from orchestrator.schemas import DagNode, Tier1Config
+from orchestrator.schemas import DagNode, GateDecision, Tier1Config
 from orchestrator.telemetry import TelemetryManager
 
 
@@ -87,15 +86,6 @@ def _inspect_commands_log(
             has_passing_run = True
         latest_run_failed = not passed
     return has_passing_run, latest_run_failed, has_blinding_violation
-
-
-class GateDecision(str, Enum):
-    """Routing outcomes produced by the Tier-1 Decision Gate."""
-
-    AUTO_APPROVE = "auto_approve"
-    ESCALATE_TIER2 = "escalate_tier2"
-    RETRY = "retry"
-    HALT_HUMAN_GATE = "halt_human_gate"
 
 
 @dataclass
