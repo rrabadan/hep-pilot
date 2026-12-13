@@ -37,6 +37,7 @@ from orchestrator.schemas.config import (
 from orchestrator.schemas.dag import (
     DagNode,
     DagPlan,
+    GateDecision,
     NodeStatus,
     load_dag_plan,
     save_dag_plan,
@@ -82,6 +83,7 @@ __all__ = [
     "DatasetInput",
     "EnvironmentSpec",
     "DecisionLogEntry",
+    "GateDecision",
     "GuardrailsConfig",
     "HarnessesConfig",
     "IndexedReference",

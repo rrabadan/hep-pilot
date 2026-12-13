@@ -8,7 +8,7 @@ A harness-agnostic, deterministic control-plane framework for executing end-to-e
 - **Deterministic Control Plane:** `orchestrator/state_machine/` owns DAG execution, dependency resolution, retries, cost/regression guardrails, downstream invalidation, and per-phase git commits—never an LLM.
 - **Stateless, Scoped Sub-Agents:** Planning gathers literature synthesis, repo reverse-engineering, and data profiling in parallel to ephemeral sub-agents that return concise markdown briefs in `workspace/research_briefs/` and `workspace/DATA_PROFILE.md`.
 - **Independent External MCP Ecosystem:** MCP servers are independent external projects registered in `config/mcp_servers.json` by `category` (`knowledgebase`, `code_archaeology`, `compute`, `custom`) and `access` (`read_only`, `read_write`), with dynamic tool discovery (`list_tools`).
-- **Two-Tier Verification & Observability:** Every phase passes through a calibrated Tier-1 `DecisionGate` (`heuristic` or `gemini`), escalating uncertain nodes (`0.50 <= confidence < 0.90`) to an independent Tier-2 `adversarial_reviewer` that can emit cross-phase `REGRESSION_TICKETS.md`.
+- **Two-Tier Verification & Observability:** Every phase passes through a deterministic Tier-1 pass/fail checklist (failing nodes retry in `autonomous` mode or halt in `gated` mode); passing nodes always escalate to an independent Tier-2 `adversarial_reviewer` that can emit cross-phase `REGRESSION_TICKETS.md`.
 
 ## Repository Layout
 
@@ -19,7 +19,7 @@ hep-pilot/
 ├── config/
 │   ├── harnesses.yaml                # Role -> adapter/model/cost + optional MCP overrides
 │   ├── mcp_servers.json              # External independent MCP servers (knowledgebase, github/gitlab, compute)
-│   └── thresholds.yaml               # Tier-1 confidence thresholds & retry/cost guardrails
+│   └── thresholds.yaml               # Retry, regression, amendment, cost, and command-timeout guardrails
 ├── docs/
 │   └── knowledgebase_contract.md     # Formal plugin contract for knowledgebase MCP servers
 ├── orchestrator/
@@ -27,8 +27,8 @@ hep-pilot/
 │   ├── state_machine/                # Planning gather/synthesize, DAG loop, regression routing, git provenance
 │   ├── harness_adapter/              # Harness adapters (`claude_code`, `generic_cli`, `mock_benchmark`, parsers)
 │   ├── mcp_client.py                 # Category/access resolver, stdio/HTTP/SSE client, tool discovery
-│   ├── decision_gate.py              # Tier-1 `DecisionGate` (`HeuristicDecisionEvaluator`, `GeminiDecisionEvaluator`)
-│   ├── telemetry.py                  # OpenTelemetry GenAI spans/metrics + JSONL loggers
+│   ├── decision_gate.py              # Tier-1 deterministic pass/fail checklist (`evaluate_tier1`)
+│   ├── telemetry.py                  # Append-only JSONL loggers (`DECISION_LOG`, `provenance`), transcripts & hashing
 │   └── schemas/                      # Pydantic v2 models (`config`, `planning`, `dag`, `artifacts`)
 ├── roles/                            # Harness-neutral system prompts per role
 │   ├── lead_architect.md
@@ -178,12 +178,12 @@ For offline demos without external installations, use `--mcp-config examples/z_m
 
 ## Verification, Observability & Provenance
 
-- **Tier-1 Confidence Gate (`orchestrator/decision_gate.py`):** Evaluates node deliverables via `heuristic` (default) or `gemini` (`GEMINI_API_KEY` + `evaluator: gemini` in `config/thresholds.yaml`):
-  - `>= 0.90`: Auto-approve and advance DAG.
-  - `0.50 .. 0.90`: Escalate to Tier-2 `adversarial_reviewer`.
-  - `< 0.50`: Automatic retry (`autonomous`) or halt at human gate (`gated`).
+- **Tier-1 Pass/Fail Checklist (`orchestrator/decision_gate.py`):** Deterministically checks implementer exit status, deliverable existence/non-emptiness/freshness, `BLOCKED` markers, current-attempt `hep-run` / `smoke_test.log` evidence, and blinding violations (`commands.jsonl`):
+  - **Pass (`confidence=1.0`):** Always reviewed by Tier-2 `adversarial_reviewer` (with any advisory findings such as missing citations or `closure_pull >= 2.0` attached).
+  - **Fail (`confidence=0.0`):** Automatic retry (`autonomous`) or halt at human gate (`gated`).
+  - **Blinding violation:** Immediate halt at human gate regardless of mode.
 - **Regression Invalidation:** When `adversarial_reviewer` opens a ticket targeting an upstream node, `orchestrator/state_machine/` moves the target node and all transitive downstream `phases/<node>` directories into `.invalidated/<timestamp>_<ticket_id>/`, resets them to `pending`, and passes the open ticket to the target node's next `WorkspaceContext`.
-- **Observability:** Emits OpenTelemetry GenAI spans (`invoke_agent`, `chat`, `execute_tool`) and metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`) to `workspace/telemetry_spans.jsonl` (and OTLP HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set), alongside append-only `DECISION_LOG.jsonl`, `provenance.jsonl`, and per-phase git commits inside the workspace.
+- **Observability:** Writes append-only `DECISION_LOG.jsonl` and `provenance.jsonl` ledgers, per-turn transcripts under `logs/` with token counts and per-turn USD cost, and per-phase git commits inside the workspace.
 
 ## Planned TODOs
 

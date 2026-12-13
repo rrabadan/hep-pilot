@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import glob
 import hashlib
-import itertools
 import json
 import os
 import shlex
@@ -34,6 +33,7 @@ from orchestrator.environment import (
     lock_hash_for,
     run_prefix,
 )
+from orchestrator.paths import resolve_local_target
 
 DEFAULT_MAX_COMMAND_SECONDS = 1800
 EXIT_TIMEOUT = 124
@@ -125,21 +125,18 @@ def _has_blinding_violation(command: Sequence[str], cwd: Path) -> bool:
         cleaned = cand.strip().strip("\"'")
         if not cleaned:
             continue
-        p = Path(cleaned).expanduser()
-        if not p.is_absolute():
-            p = cwd / p
-        to_hash: list[Path] = []
-        if glob.has_magic(cleaned):
-            literal = list(itertools.takewhile(lambda part: not glob.has_magic(part), p.parts))
-            if literal:
-                to_hash.append(Path(*literal).resolve())
-        elif p.exists() or p.is_symlink():
-            to_hash.append(p.resolve())
-        for resolved in to_hash:
-            for check_path in (resolved, *resolved.parents):
-                digest = hashlib.sha256(str(check_path).encode("utf-8")).hexdigest()
-                if digest in blinded:
-                    return True
+        if not glob.has_magic(cleaned):
+            probe = Path(cleaned).expanduser()
+            probe = probe if probe.is_absolute() else cwd / probe
+            if not (probe.exists() or probe.is_symlink()):
+                continue
+        resolved = resolve_local_target(cleaned, cwd)
+        if resolved is None:
+            continue
+        for check_path in (resolved, *resolved.parents):
+            digest = hashlib.sha256(str(check_path).encode("utf-8")).hexdigest()
+            if digest in blinded:
+                return True
     return False
 
 

@@ -10,6 +10,14 @@ import yaml
 from pydantic import BaseModel, Field, model_validator
 
 
+class GateDecision(str, Enum):
+    """Routing outcomes produced by the Tier-1 Decision Gate."""
+
+    ESCALATE_TIER2 = "escalate_tier2"
+    RETRY = "retry"
+    HALT_HUMAN_GATE = "halt_human_gate"
+
+
 class NodeStatus(str, Enum):
     """Deterministic lifecycle states for a DAG node."""
 

@@ -2,36 +2,14 @@
 
 from __future__ import annotations
 
-import glob
-import itertools
-import os
 import re
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, model_validator
 
-BLINDED_PATH_PLACEHOLDER = "<blinded>"
-_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
-
-
-def _local_dataset_bounds(raw: str) -> tuple[Path, Path] | None:
-    """Return `(target, directory)` for a local dataset path/glob, or None for remote URIs."""
-    cleaned = raw.strip()
-    if not cleaned or cleaned == BLINDED_PATH_PLACEHOLDER or _URI_SCHEME_RE.match(cleaned):
-        return None
-    if glob.has_magic(cleaned):
-        parts = Path(cleaned).expanduser().parts
-        literal = list(itertools.takewhile(lambda x: not glob.has_magic(x), parts))
-        if not literal:
-            return None
-        prefix = Path(*literal).resolve()
-        return prefix, prefix
-    expanded = Path(cleaned).expanduser()
-    resolved = expanded.resolve() if expanded.is_absolute() else Path(os.path.abspath(expanded))
-    is_dir = cleaned.endswith(("/", os.sep)) or resolved.is_dir()
-    return resolved, (resolved if is_dir else resolved.parent)
+from orchestrator.paths import BLINDED_PATH_PLACEHOLDER, is_remote_uri, local_dataset_bounds
 
 # ---------------------------------------------------------------------------
 # Per-Analysis Input Manifest (`ANALYSIS_INPUT.yaml`) & Indexed Refs
@@ -82,6 +60,26 @@ class DatasetInput(BaseModel):
             self.blinded_view = stripped or None
         if self.blinded_view is not None and not self.blinded:
             raise ValueError("DatasetInput.blinded_view is only valid when blinded=True.")
+        if self.blinded:
+            cleaned = self.path.strip()
+            if (
+                cleaned != BLINDED_PATH_PLACEHOLDER
+                and not is_remote_uri(cleaned)
+                and not Path(cleaned).expanduser().is_absolute()
+            ):
+                raise ValueError(
+                    f"Blinded dataset path '{self.path}' must be an absolute path "
+                    "(or remote URI)."
+                )
+            if (
+                self.blinded_view is not None
+                and not is_remote_uri(self.blinded_view)
+                and not Path(self.blinded_view).expanduser().is_absolute()
+            ):
+                raise ValueError(
+                    f"Blinded view path '{self.blinded_view}' must be an absolute path "
+                    "(or remote URI)."
+                )
         return self
 
 
@@ -106,20 +104,25 @@ class AnalysisInput(BaseModel):
     environment: EnvironmentSpec = Field(default_factory=EnvironmentSpec)
 
     @model_validator(mode="after")
-    def _validate_blinded_directories(self) -> AnalysisInput:
+    def _validate_blinded_directories(self, info: ValidationInfo) -> AnalysisInput:
+        base = (
+            info.context.get("base_dir", Path.cwd())
+            if isinstance(info.context, dict)
+            else Path.cwd()
+        )
         blinded: list[tuple[str, Path, Path]] = []
         visible: list[tuple[str, Path]] = []
         for ds in self.datasets:
             if ds.blinded:
-                bounds = _local_dataset_bounds(ds.path)
+                bounds = local_dataset_bounds(ds.path, base)
                 if bounds is not None:
                     blinded.append((ds.path, bounds[0], bounds[1]))
                 if ds.blinded_view:
-                    view_bounds = _local_dataset_bounds(ds.blinded_view)
+                    view_bounds = local_dataset_bounds(ds.blinded_view, base)
                     if view_bounds is not None:
                         visible.append((ds.blinded_view, view_bounds[1]))
             else:
-                bounds = _local_dataset_bounds(ds.path)
+                bounds = local_dataset_bounds(ds.path, base)
                 if bounds is not None:
                     visible.append((ds.path, bounds[1]))
 
@@ -199,7 +202,7 @@ class IngestResponse(BaseModel):
 def load_analysis_input(path: Path) -> AnalysisInput:
     """Load and validate an `ANALYSIS_INPUT.yaml` manifest."""
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return AnalysisInput.model_validate(raw)
+    return AnalysisInput.model_validate(raw, context={"base_dir": path.resolve().parent})
 
 
 def save_analysis_input(manifest: AnalysisInput, path: Path) -> None:

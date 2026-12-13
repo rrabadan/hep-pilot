@@ -15,7 +15,6 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
 from orchestrator.schemas import McpServerConfig, McpServersConfig, load_mcp_servers_config
-from orchestrator.telemetry import TelemetryManager
 
 
 def resolve_role_mcp_servers(
@@ -64,13 +63,12 @@ def write_scoped_mcp_json(servers: dict[str, McpServerConfig], dest: Path) -> Pa
 
 
 class McpToolClient:
-    """Synchronous wrapper around stdio/HTTP/SSE MCP client sessions with OTel instrumentation."""
+    """Synchronous wrapper around stdio/HTTP/SSE MCP client sessions."""
 
     def __init__(
         self,
         mcp_config_path: Path | None = None,
         servers: dict[str, McpServerConfig] | None = None,
-        telemetry: TelemetryManager | None = None,
         cwd: Path | None = None,
     ) -> None:
         if servers is not None:
@@ -79,7 +77,6 @@ class McpToolClient:
             self.servers = load_mcp_servers_config(mcp_config_path).mcpServers
         else:
             self.servers = {}
-        self.telemetry = telemetry
         self.cwd = cwd
 
     @asynccontextmanager
@@ -168,13 +165,6 @@ class McpToolClient:
                 except (TypeError, json.JSONDecodeError):
                     return text
 
-        if self.telemetry is not None:
-            with self.telemetry.span_execute_tool(
-                server_name=server_name,
-                tool_name=tool_name,
-                node_id=node_id,
-            ):
-                return asyncio.run(_invoke())
         return asyncio.run(_invoke())
 
     def list_tools(self, server_name: str) -> list[str]:

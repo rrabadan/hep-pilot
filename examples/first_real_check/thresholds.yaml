@@ -1,11 +1,4 @@
-# First real check: always run the Tier-2 reviewer (no Tier-1 auto-approve), tight caps.
-tier1:
-  auto_approve_threshold: 0.90
-  escalate_threshold: 0.50
-  require_tier2_review: true
-  evaluator: heuristic
-  timeout_seconds: 60
-
+# First real check: tight caps.
 guardrails:
   max_retries_per_node: 1
   max_regressions_per_node: 1
