@@ -223,6 +223,15 @@ def _execute_detached(
     job_id = str(proc.pid)
     rel_exit = _rel_to_workspace(exit_path, workspace)
     rel_log = _rel_to_workspace(log_path, workspace)
+    handle = JobHandle(
+        backend="local",
+        job_id=job_id,
+        event_log=rel_exit,
+        stdout_glob=rel_log,
+        poll_interval_seconds=poll_interval,
+        max_wait_hours=max_wait_hours,
+        collect=collect,
+    )
     _append_log(
         workspace,
         node_id,
@@ -235,21 +244,17 @@ def _execute_detached(
             "job_id": job_id,
             "event_log": rel_exit,
             "stdout_glob": rel_log,
+            "stderr_glob": handle.stderr_glob,
+            "poll_interval_seconds": handle.poll_interval_seconds,
+            "max_wait_hours": handle.max_wait_hours,
+            "collect": handle.collect,
+            "submitted_at": handle.submitted_at,
             "argv": display,
             "cwd": rel_cwd,
             "timeout_seconds": None,
             "env_manager": detect_manager(workspace),
             "env_lock_hash": lock_hash_for(workspace),
         },
-    )
-    handle = JobHandle(
-        backend="local",
-        job_id=job_id,
-        event_log=rel_exit,
-        stdout_glob=rel_log,
-        poll_interval_seconds=poll_interval,
-        max_wait_hours=max_wait_hours,
-        collect=collect,
     )
     save_job_handle(handle, cwd / "JOB_HANDLE.yaml")
     click.echo(

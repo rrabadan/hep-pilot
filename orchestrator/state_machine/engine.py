@@ -349,10 +349,9 @@ class OrchestratorEngine:
             verdict = "job_timed_out" if timed_out else "job_failed"
             reason = res.summary
             if handle is not None:
-                if timed_out or res.exit_code is not None:
-                    self.jobs.record_completion(
-                        node.id, handle, exit_code=res.exit_code, timed_out=timed_out
-                    )
+                self.jobs.record_completion(
+                    node.id, handle, exit_code=res.exit_code, timed_out=timed_out
+                )
                 self.ctx.decision_logger.log(
                     DecisionLogEntry(
                         node_id=node.id,

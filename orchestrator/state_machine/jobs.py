@@ -16,10 +16,8 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from orchestrator.decision_gate import _parse_iso_epoch
-from orchestrator.schemas import JobHandle, load_job_handle
+from orchestrator.schemas import JobHandle
 from orchestrator.state_machine.context import RunContext
-
-_TERMINAL_JOB_VERDICTS = frozenset({"job_succeeded", "job_failed", "job_timed_out"})
 
 
 @dataclass(frozen=True)
@@ -71,9 +69,7 @@ def _is_valid_phase_glob(node_id: str, pattern: str) -> bool:
     if not pat:
         return True
     p = Path(pat)
-    if p.is_absolute() or ".." in p.parts:
-        return False
-    return pat.startswith(f"phases/{node_id}/")
+    return not p.is_absolute() and ".." not in p.parts and pat.startswith(f"phases/{node_id}/")
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -85,14 +81,11 @@ def _pid_is_alive(pid: int) -> bool:
     except PermissionError:
         return True
     if sys.platform.startswith("linux"):
-        stat_path = Path(f"/proc/{pid}/stat")
         try:
-            text = stat_path.read_text(encoding="utf-8", errors="replace")
+            text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
             rparen = text.rfind(")")
-            if rparen != -1:
-                state_char = text[rparen + 2 : rparen + 3]
-                if state_char == "Z":
-                    return False
+            if rparen != -1 and text[rparen + 2 : rparen + 3] == "Z":
+                return False
         except OSError:
             return False
     return True
@@ -110,10 +103,7 @@ def _is_hep_run_wrapper(pid: int, exit_path: Path) -> bool:
         return bool(args) and Path(args[0]).name == "sh" and expected_exit in args
 
     proc = subprocess.run(
-        ["ps", "-o", "args=", "-p", str(pid)],
-        capture_output=True,
-        text=True,
-        check=False,
+        ["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, check=False
     )
     if proc.returncode != 0:
         return False
@@ -157,13 +147,9 @@ class LocalJobBackend:
         try:
             pid = int(handle.job_id)
         except ValueError:
-            return JobPollResult(
-                state="failed", summary=f"Invalid local job_id {handle.job_id!r}"
-            )
+            return JobPollResult(state="failed", summary=f"Invalid local job_id {handle.job_id!r}")
         if pid <= 0:
-            return JobPollResult(
-                state="failed", summary=f"Invalid local job_id {handle.job_id!r}"
-            )
+            return JobPollResult(state="failed", summary=f"Invalid local job_id {handle.job_id!r}")
 
         if _pid_is_alive(pid):
             return JobPollResult(state="running", summary=f"Local pid {pid} still running")
@@ -179,19 +165,14 @@ class LocalJobBackend:
             code = int(exit_path.read_text(encoding="utf-8").strip())
         except (OSError, ValueError) as exc:
             return JobPollResult(
-                state="failed",
-                summary=f"Malformed exit code file {display_path}: {exc}",
+                state="failed", summary=f"Malformed exit code file {display_path}: {exc}"
             )
         if code == 0:
             return JobPollResult(
-                state="succeeded",
-                summary="Detached job completed with exit_code=0",
-                exit_code=0,
+                state="succeeded", summary="Detached job completed with exit_code=0", exit_code=0
             )
         return JobPollResult(
-            state="failed",
-            summary=f"Detached job failed with exit_code={code}",
-            exit_code=code,
+            state="failed", summary=f"Detached job failed with exit_code={code}", exit_code=code
         )
 
     def fetch_logs(
@@ -252,7 +233,7 @@ class LocalJobBackend:
 
 
 class JobHandler:
-    """Validates `JOB_HANDLE.yaml` provenance, tracks consumed jobs, and polls backends."""
+    """Rebuilds active job handles from `commands.jsonl`, tracks counts, and polls backends."""
 
     def __init__(
         self,
@@ -262,60 +243,11 @@ class JobHandler:
         self.ctx = ctx
         self._backends: dict[str, JobBackend] = backends or {"local": LocalJobBackend()}
 
-    def _scan_decision_log(self, node_id: str) -> tuple[set[str], int]:
-        """Return `(consumed_job_ids, jobs_used_since_last_reset)` from `DECISION_LOG.jsonl`."""
-        log_path = self.ctx.workspace_dir / "DECISION_LOG.jsonl"
-        if not log_path.is_file():
-            return set(), 0
-        consumed: set[str] = set()
-        jobs_in_cycle = 0
-        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                rec = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            rec_node = rec.get("node_id")
-            verdict = str(rec.get("tier2_verdict") or "")
-            if rec_node == node_id and verdict in _TERMINAL_JOB_VERDICTS:
-                raw_cites = rec.get("citations") or []
-                if isinstance(raw_cites, list):
-                    for cid in raw_cites:
-                        if cid:
-                            consumed.add(str(cid))
-                jobs_in_cycle += 1
-            elif (
-                (rec_node == node_id and verdict == "approved")
-                or verdict.startswith(f"regressed->{node_id} ")
-                or verdict.startswith(f"in_place->{node_id} ")
-            ):
-                jobs_in_cycle = 0
-        return consumed, jobs_in_cycle
-
-    def is_consumed(self, node_id: str, job_id: str) -> bool:
-        consumed, _ = self._scan_decision_log(node_id)
-        return job_id in consumed
-
-    def jobs_used(self, node_id: str) -> int:
-        _, count = self._scan_decision_log(node_id)
-        return count
-
-    def verify_handle_provenance(
-        self,
-        node_id: str,
-        handle: JobHandle,
-        *,
-        attempt_started_at: float | None = None,
-    ) -> dict[str, object] | None:
-        """Return matching `run_detached` record from `phases/<node>/commands.jsonl`, or None."""
+    def _read_commands(self, node_id: str) -> list[dict[str, object]]:
         log_path = self.ctx.workspace_dir / "phases" / node_id / "commands.jsonl"
         if not log_path.is_file():
-            return None
-        cutoff = math.floor(attempt_started_at) if attempt_started_at is not None else None
+            return []
+        records: list[dict[str, object]] = []
         for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
             stripped = line.strip()
             if not stripped:
@@ -324,28 +256,11 @@ class JobHandler:
                 rec = json.loads(stripped)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(rec, dict) or rec.get("kind") != "run_detached":
-                continue
-            if bool(rec.get("blinding_violation", False)):
-                continue
-            if str(rec.get("backend", "local")) != handle.backend:
-                continue
-            if str(rec.get("job_id", "")) != handle.job_id:
-                continue
-            if cutoff is not None:
-                ts = _parse_iso_epoch(rec.get("timestamp"))
-                if ts is None or ts < cutoff:
-                    continue
-            return rec
-        return None
+            if isinstance(rec, dict):
+                records.append(rec)
+        return records
 
-    def _trusted_handle(
-        self,
-        node_id: str,
-        yaml_handle: JobHandle,
-        rec: dict[str, object],
-    ) -> JobHandle | None:
-        """Build authoritative `JobHandle` taking paths only from the `commands.jsonl` record."""
+    def _record_to_handle(self, node_id: str, rec: dict[str, object]) -> JobHandle | None:
         backend = str(rec.get("backend") or "local").strip()
         job_id = str(rec.get("job_id") or "").strip()
         event_log = str(rec.get("event_log") or "").strip()
@@ -357,88 +272,79 @@ class JobHandler:
             node_id, stderr_glob
         )):
             return None
+        submitted_at = str(rec.get("submitted_at") or rec.get("timestamp") or "").strip()
         return JobHandle(
             backend=backend,
             job_id=job_id,
             event_log=event_log,
             stdout_glob=stdout_glob,
             stderr_glob=stderr_glob,
-            poll_interval_seconds=yaml_handle.poll_interval_seconds,
-            max_wait_hours=yaml_handle.max_wait_hours,
-            collect=yaml_handle.collect,
-            submitted_at=yaml_handle.submitted_at,
+            poll_interval_seconds=int(rec.get("poll_interval_seconds") or 120),
+            max_wait_hours=float(rec.get("max_wait_hours") or 24.0),
+            collect=str(rec.get("collect") or ""),
+            **({"submitted_at": submitted_at} if submitted_at else {}),
         )
 
-    def find_pending_handle(
-        self, node_id: str, *, attempt_started_at: float
+    def _latest_unconsumed_handle(
+        self, node_id: str, *, attempt_started_at: float | None = None
     ) -> JobHandle | None:
-        """Return a fresh, unconsumed, provenance-verified `JobHandle`, or None."""
-        handle_path = self.ctx.workspace_dir / "phases" / node_id / "JOB_HANDLE.yaml"
-        if not handle_path.is_file():
-            return None
-        try:
-            if handle_path.stat().st_mtime < attempt_started_at:
+        records = self._read_commands(node_id)
+        consumed = {
+            str(r["job_id"])
+            for r in records
+            if r.get("kind") == "run_detached_done" and r.get("job_id")
+        }
+        cutoff = math.floor(attempt_started_at) if attempt_started_at is not None else None
+        for rec in reversed(records):
+            kind = rec.get("kind")
+            if kind == "attempt_reset":
                 return None
-            yaml_handle = load_job_handle(handle_path)
-        except Exception as exc:
-            self.ctx.emit_progress(f"[{node_id}] ignoring invalid JOB_HANDLE.yaml: {exc}")
-            return None
-        if self.is_consumed(node_id, yaml_handle.job_id):
-            return None
-        rec = self.verify_handle_provenance(
-            node_id, yaml_handle, attempt_started_at=attempt_started_at
-        )
-        handle = self._trusted_handle(node_id, yaml_handle, rec) if rec is not None else None
-        if handle is None:
-            self.ctx.emit_progress(
-                f"[{node_id}] rejecting unverified JOB_HANDLE.yaml (no matching "
-                f"commands.jsonl record for backend={yaml_handle.backend!r}, "
-                f"job_id={yaml_handle.job_id!r})"
-            )
-            return None
-        if handle.backend not in self._backends:
-            self.ctx.emit_progress(
-                f"[{node_id}] rejecting JOB_HANDLE.yaml with unknown backend {handle.backend!r}"
-            )
-            return None
-        return handle
+            if kind != "run_detached" or bool(rec.get("blinding_violation", False)):
+                continue
+            if cutoff is not None:
+                ts = _parse_iso_epoch(rec.get("timestamp"))
+                if ts is None or ts < cutoff:
+                    return None
+            if str(rec.get("job_id") or "") in consumed:
+                return None
+            try:
+                handle = self._record_to_handle(node_id, rec)
+            except Exception as exc:
+                self.ctx.emit_progress(f"[{node_id}] ignoring invalid run_detached record: {exc}")
+                return None
+            if handle is None or handle.backend not in self._backends:
+                self.ctx.emit_progress(
+                    f"[{node_id}] ignoring invalid/unknown run_detached record "
+                    f"(job_id={rec.get('job_id')!r})"
+                )
+                return None
+            return handle
+        return None
+
+    def jobs_used(self, node_id: str) -> int:
+        """Count completed async jobs recorded since the last `attempt_reset`."""
+        count = 0
+        for rec in self._read_commands(node_id):
+            kind = rec.get("kind")
+            if kind == "attempt_reset":
+                count = 0
+            elif kind == "run_detached_done":
+                count += 1
+        return count
+
+    def find_pending_handle(self, node_id: str, *, attempt_started_at: float) -> JobHandle | None:
+        """Return active unconsumed `JobHandle` launched in the current attempt, or None."""
+        return self._latest_unconsumed_handle(node_id, attempt_started_at=attempt_started_at)
 
     def poll_node(self, node_id: str) -> tuple[JobHandle | None, JobPollResult, bool]:
         """Poll an `AWAITING_JOB` node. Returns `(handle, result, timed_out)`."""
-        handle_path = self.ctx.workspace_dir / "phases" / node_id / "JOB_HANDLE.yaml"
-        if not handle_path.is_file():
-            return None, JobPollResult("failed", "Missing JOB_HANDLE.yaml"), False
-        try:
-            yaml_handle = load_job_handle(handle_path)
-        except Exception as exc:
-            return None, JobPollResult("failed", f"Invalid JOB_HANDLE.yaml: {exc}"), False
-        rec = self.verify_handle_provenance(node_id, yaml_handle)
-        handle = self._trusted_handle(node_id, yaml_handle, rec) if rec is not None else None
+        handle = self._latest_unconsumed_handle(node_id)
         if handle is None:
-            return (
-                None,
-                JobPollResult(
-                    "failed",
-                    f"Unverified JOB_HANDLE.yaml for job_id={yaml_handle.job_id!r}",
-                ),
-                False,
-            )
-        backend = self._backends.get(handle.backend)
-        if backend is None:
-            return (
-                None,
-                JobPollResult("failed", f"Unknown job backend {handle.backend!r}"),
-                False,
-            )
-
+            return None, JobPollResult("failed", "Missing or invalid run_detached record"), False
+        backend = self._backends[handle.backend]
         res = backend.poll(handle, self.ctx.workspace_dir, node_id)
         if res.state == "running":
-            submitted = _parse_iso_epoch(handle.submitted_at)
-            if submitted is None:
-                try:
-                    submitted = handle_path.stat().st_mtime
-                except OSError:
-                    submitted = time.time()
+            submitted = _parse_iso_epoch(handle.submitted_at) or time.time()
             if (time.time() - submitted) >= handle.max_wait_hours * 3600.0:
                 if not backend.cancel(handle, self.ctx.workspace_dir, node_id):
                     self.ctx.emit_progress(
@@ -463,7 +369,7 @@ class JobHandler:
         exit_code: int | None,
         timed_out: bool,
     ) -> None:
-        """Append `run_detached_done` to `phases/<node>/commands.jsonl` for Tier-1 accounting."""
+        """Append `run_detached_done` to `phases/<node>/commands.jsonl` for Tier-1/consumed."""
         log_path = self.ctx.workspace_dir / "phases" / node_id / "commands.jsonl"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         record = {
@@ -485,24 +391,12 @@ class JobHandler:
         return backend.fetch_logs(handle, self.ctx.workspace_dir, node_id, max_chars=max_chars)
 
     def cancel_node(self, node_id: str) -> None:
-        """Cancel a running job iff `JOB_HANDLE.yaml` passes provenance and wrapper checks."""
-        handle_path = self.ctx.workspace_dir / "phases" / node_id / "JOB_HANDLE.yaml"
-        if not handle_path.is_file():
-            return
-        try:
-            yaml_handle = load_job_handle(handle_path)
-        except Exception:
-            return
-        rec = self.verify_handle_provenance(node_id, yaml_handle)
-        handle = self._trusted_handle(node_id, yaml_handle, rec) if rec is not None else None
+        """Cancel the latest active job if provenance and wrapper checks pass."""
+        handle = self._latest_unconsumed_handle(node_id)
         if handle is None:
-            self.ctx.emit_progress(
-                f"[{node_id}] refusing cancel() for unverified JOB_HANDLE.yaml "
-                f"(job_id={yaml_handle.job_id!r})"
-            )
             return
-        backend = self._backends.get(handle.backend)
-        if backend is not None and not backend.cancel(handle, self.ctx.workspace_dir, node_id):
+        backend = self._backends[handle.backend]
+        if not backend.cancel(handle, self.ctx.workspace_dir, node_id):
             self.ctx.emit_progress(
                 f"[{node_id}] refusing cancel() for pid={handle.job_id!r} "
                 "(not a verified hep-run wrapper)"

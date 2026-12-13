@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -129,6 +130,19 @@ class RegressionHandler:
                 skipped_all.extend(f"{nid}/{rel}" for rel in skipped)
                 for stale in (phase_dir / f"REVIEW_{nid}.md", phase_dir / "smoke_test.log"):
                     stale.unlink(missing_ok=True)
+                cmds_log = phase_dir / "commands.jsonl"
+                if cmds_log.is_file():
+                    with cmds_log.open("a", encoding="utf-8") as fh:
+                        fh.write(
+                            json.dumps(
+                                {
+                                    "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+                                    "kind": "attempt_reset",
+                                    "node_id": nid,
+                                }
+                            )
+                            + "\n"
+                        )
             self.ctx.approved_gates.discard(nid)
             n.status = NodeStatus.REGRESSED
             if nid == target_id and descendant_reason is None:

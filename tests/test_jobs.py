@@ -281,11 +281,13 @@ def test_async_job_failure_timeout_and_max_jobs(tmp_path: Path, case: str) -> No
                 max_wait_hours=1e-7,
             )
             assert r.exit_code == 0
-            # Backdate submitted_at slightly so timeout triggers on the first poll.
-            hp = pdir / "JOB_HANDLE.yaml"
-            h = load_job_handle(hp)
-            h.submitted_at = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
-            save_job_handle(h, hp)
+            # Backdate submitted_at on the commands.jsonl launch record so timeout triggers first.
+            cmd_path = pdir / "commands.jsonl"
+            lines = cmd_path.read_text(encoding="utf-8").splitlines()
+            rec = json.loads(lines[-1])
+            rec["submitted_at"] = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+            lines[-1] = json.dumps(rec)
+            cmd_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             return AgentResult(success=True, summary="submitted slow job")
         if case == "max_jobs" and attempts in (1, 2):
             code = "print('ok')" if attempts == 1 else "import time; time.sleep(10)"
