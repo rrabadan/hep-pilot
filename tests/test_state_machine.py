@@ -38,7 +38,12 @@ from orchestrator.schemas import (
     parse_regression_tickets,
     save_dag_plan,
 )
-from orchestrator.state_machine import ROLE_CAPABILITIES, GitProvenanceManager, OrchestratorEngine
+from orchestrator.state_machine import (
+    ROLE_CAPABILITIES,
+    GitProvenanceManager,
+    OrchestratorEngine,
+    PlanningBlockedError,
+)
 from orchestrator.state_machine import regression as reg_mod
 from orchestrator.state_machine.amendment import count_spec_amendments, validate_spec_amendment
 from orchestrator.state_machine.context import RunContext
@@ -1380,3 +1385,66 @@ def test_plan_step_fails_on_invalid_or_missing_research_requests(tmp_path: Path)
     assert subprocess.run(
         ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
     ).stdout.splitlines()[0] == "planning: write RESEARCH_REQUESTS.yaml"
+
+
+def test_gather_missing_outputs_blocks_and_skips_marker(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    manifest = AnalysisInput(
+        analysis_name="t",
+        goal="Measure g",
+        datasets=[DatasetInput(path="data.root", blinded=False)],
+    )
+    prompts: dict[str, tuple[str, dict[str, object]]] = {}
+    write_expected = [False]
+
+    def arch_h(role_prompt, ctx, skills, mcps):
+        (ws / "RESEARCH_REQUESTS.yaml").write_text(
+            "goal: Measure g\nliterature_queries:\n"
+            "  - {id: L1, topic: Sel, query: Q}\n"
+            "code_archaeology_queries: []\n"
+            "data_profile_request:\n  data_paths: [data.root]\n",
+            encoding="utf-8",
+        )
+        return AgentResult(success=True, summary="plan")
+
+    def scout_h(role_prompt, ctx, skills, mcps):
+        prompts["scout"] = (ctx.task_prompt, dict(ctx.metadata))
+        if write_expected[0]:
+            out = ws / "research_briefs" / "lit_L1.md"
+        else:
+            out = ws / "workspace" / "research_briefs" / "lit_L1.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("# Brief\n", encoding="utf-8")
+        return AgentResult(success=True, summary="lit")
+
+    def dp_h(role_prompt, ctx, skills, mcps):
+        prompts["profiler"] = (ctx.task_prompt, dict(ctx.metadata))
+        if write_expected[0]:
+            (ws / "DATA_PROFILE.md").write_text("# Profile\n", encoding="utf-8")
+        return AgentResult(success=True, summary="Should I proceed?")
+
+    eng = make_engine(
+        ws,
+        handlers={
+            "lead_architect": arch_h,
+            "sub_literature_scout": scout_h,
+            "sub_data_profiler": dp_h,
+        },
+    )
+    with pytest.raises(PlanningBlockedError) as exc_info:
+        eng.run(goal="Measure g", analysis_input=manifest, stop_after="gather")
+    joined = "\n".join(exc_info.value.blockers)
+    assert "research_briefs/lit_L1.md" in joined and "DATA_PROFILE.md" in joined
+    assert not (ws / "research_briefs" / ".gather_complete").exists()
+    assert prompts["scout"][1]["output_path"] == "research_briefs/lit_L1.md"
+    assert "research_briefs/lit_L1.md" in prompts["scout"][0]
+    assert prompts["profiler"][1]["output_path"] == "DATA_PROFILE.md"
+    assert "DATA_PROFILE.md" in prompts["profiler"][0]
+
+    # Resume once the sub-agents write the expected workspace-relative files.
+    write_expected[0] = True
+    assert (
+        eng.run(goal="Measure g", analysis_input=manifest, resume=True, stop_after="gather")
+        is None
+    )
+    assert (ws / "research_briefs" / ".gather_complete").is_file()

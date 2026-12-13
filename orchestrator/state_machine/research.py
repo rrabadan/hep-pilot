@@ -28,6 +28,33 @@ def gather_complete(ctx: RunContext) -> bool:
     return (ctx.workspace_dir / GATHER_MARKER).exists()
 
 
+def brief_relpath(kind: str, query_id: str) -> str:
+    """Canonical workspace-relative brief path for a literature (`lit`) or code (`rea`) query."""
+    return f"research_briefs/{kind}_{query_id}.md"
+
+
+def profiler_data_paths(ctx: RunContext, requests: ResearchRequests) -> list[str]:
+    """Visible dataset paths and declared blinded views to pass to `sub_data_profiler`."""
+    paths = [p for p in requests.data_profile_request.data_paths if not ctx.is_blinded_path(p)]
+    for view in ctx.blinded_views:
+        view_str = str(view)
+        if view_str not in paths:
+            paths.append(view_str)
+    return paths
+
+
+def expected_gather_outputs(
+    ctx: RunContext, requests: ResearchRequests, *, has_datasets: bool
+) -> list[Path]:
+    """Expected workspace output paths produced during the Planning gather step."""
+    ws = ctx.workspace_dir
+    expected = [ws / brief_relpath("lit", lq.id) for lq in requests.literature_queries]
+    expected.extend(ws / brief_relpath("rea", cq.id) for cq in requests.code_archaeology_queries)
+    if has_datasets or profiler_data_paths(ctx, requests):
+        expected.append(ws / "DATA_PROFILE.md")
+    return expected
+
+
 def list_briefs(ctx: RunContext) -> list[Path]:
     briefs_dir = ctx.workspace_dir / "research_briefs"
     return sorted(briefs_dir.glob("*.md")) if briefs_dir.exists() else []
@@ -176,19 +203,23 @@ def gather_evidence(
 
     tasks: list[tuple[str, WorkspaceContext]] = []
     for lq in requests.literature_queries:
+        rel_out = brief_relpath("lit", lq.id)
         tasks.append(
             (
                 "sub_literature_scout",
                 task(
                     "sub_literature_scout",
                     f"planning_lit_{lq.id}",
-                    f"{lq.topic}: {lq.query} (pinned_refs={lq.pinned_refs})",
+                    f"{lq.topic}: {lq.query} (pinned_refs={lq.pinned_refs}). "
+                    f"Write your brief to `{rel_out}`.",
                     query_id=lq.id,
                     pinned_refs=lq.pinned_refs,
+                    output_path=rel_out,
                 ),
             )
         )
     for cq in requests.code_archaeology_queries:
+        rel_out = brief_relpath("rea", cq.id)
         repo_suffix = f", repo={cq.repo_url}@{cq.ref or 'main'}" if cq.repo_url else ""
         repo_state = repo_state_for(ctx, repo_states, cq.repo_url)
         if repo_state is not None:
@@ -199,22 +230,20 @@ def gather_evidence(
                 task(
                     "sub_code_archaeologist",
                     f"planning_rea_{cq.id}",
-                    f"{cq.feature}: {cq.query} (hints={cq.target_hints}{repo_suffix})",
+                    f"{cq.feature}: {cq.query} (hints={cq.target_hints}{repo_suffix}). "
+                    f"Write your brief to `{rel_out}`.",
                     query_id=cq.id,
                     target_hints=cq.target_hints,
                     repo_url=cq.repo_url,
                     provider=cq.provider,
                     ref=cq.ref,
                     focus=cq.focus,
+                    output_path=rel_out,
                 ),
             )
         )
     profile = requests.data_profile_request
-    profiler_paths = [p for p in profile.data_paths if not ctx.is_blinded_path(p)]
-    for view in ctx.blinded_views:
-        view_str = str(view)
-        if view_str not in profiler_paths:
-            profiler_paths.append(view_str)
+    profiler_paths = profiler_data_paths(ctx, requests)
     if profiler_paths:
         tasks.append(
             (
@@ -222,8 +251,10 @@ def gather_evidence(
                 task(
                     "sub_data_profiler",
                     "planning_data_profile",
-                    f"Inspect paths={profiler_paths}, trees={profile.expected_trees}.",
+                    f"Inspect paths={profiler_paths}, trees={profile.expected_trees}. "
+                    "Write your profile to `DATA_PROFILE.md`.",
                     data_paths=profiler_paths,
+                    output_path="DATA_PROFILE.md",
                 ),
             )
         )
@@ -240,7 +271,12 @@ def gather_evidence(
         rerun: list[tuple[str, WorkspaceContext]] = []
         for role, tctx in tasks:
             blocked = _blocked_outputs(ctx, tctx)
-            output_present = has_profile if role == "sub_data_profiler" else has_briefs
+            out_rel = tctx.metadata.get("output_path")
+            if out_rel:
+                out_file = ctx.workspace_dir / str(out_rel)
+                output_present = out_file.is_file() and out_file.stat().st_size > 0
+            else:
+                output_present = has_profile if role == "sub_data_profiler" else has_briefs
             if tctx.node_id in finished and not blocked and output_present:
                 continue
             for path in blocked:  # a fresh turn may name its brief differently
