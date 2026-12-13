@@ -18,7 +18,7 @@ from orchestrator.schemas import (
     Tier1Config,
 )
 from orchestrator.state_machine import OrchestratorEngine
-from tests.test_state_machine import _mock_harnesses
+from tests.conftest import mock_harnesses
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
@@ -80,7 +80,7 @@ def test_planning_logs_repo_state_and_gives_it_to_the_archaeologist(
     engine = OrchestratorEngine(
         repo_root=Path(__file__).resolve().parent.parent,
         workspace_dir=ws,
-        harnesses_config=_mock_harnesses(),
+        harnesses_config=mock_harnesses(),
         thresholds_config=ThresholdsConfig(tier1=Tier1Config()),
         mcp_config=McpServersConfig(),
         mode="autonomous",
