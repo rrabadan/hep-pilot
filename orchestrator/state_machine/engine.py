@@ -18,6 +18,7 @@ from orchestrator.schemas import (
     DagNode,
     DagPlan,
     DecisionLogEntry,
+    EnvironmentSpec,
     GateDecision,
     HarnessesConfig,
     McpServersConfig,
@@ -137,8 +138,8 @@ class OrchestratorEngine:
             and any((not ds.blinded) or ds.blinded_view for ds in analysis_input.datasets)
         )
         bootstrapped = False
-        if not planning_only or has_datasets:  # fail before Planning spends money
-            self._check_environment_tool(analysis_input)
+        # Verify pixi/uv before Planning starts so a missing manager fails with 0 LLM spend.
+        self._check_environment_tool(analysis_input)
         self.ctx.provenance.ensure_repo()
         if not (resume and dag_path.exists() and spec_path.exists()):
             self.ctx.emit_progress(
@@ -217,11 +218,20 @@ class OrchestratorEngine:
         )
         return final_plan
 
+    def _is_mock_run(self) -> bool:
+        return self.ctx.override_adapter == "mock" or (
+            self.ctx.override_adapter is None
+            and bool(self.ctx.harnesses_config.roles)
+            and all(r.adapter == "mock" for r in self.ctx.harnesses_config.roles.values())
+        )
+
+    def _env_manager(self, analysis_input: AnalysisInput | None) -> EnvironmentManager:
+        spec = analysis_input.environment if analysis_input is not None else EnvironmentSpec()
+        return EnvironmentManager(self.ctx.workspace_dir, spec, is_mock=self._is_mock_run())
+
     def _check_environment_tool(self, analysis_input: AnalysisInput | None) -> None:
-        """Fail early if the configured environment manager (pixi or uv) is not installed."""
-        if analysis_input is None:
-            return
-        env_mgr = EnvironmentManager(self.ctx.workspace_dir, analysis_input.environment)
+        """Fail early before Planning if the resolved environment manager is unavailable."""
+        env_mgr = self._env_manager(analysis_input)
         if env_mgr.enabled:
             env_mgr.check_tool()
 
@@ -254,12 +264,10 @@ class OrchestratorEngine:
         Implementers need it, through `hep-run`; so does the data profiler when datasets
         are declared.
         """
-        if analysis_input is None:
-            return
-        env_mgr = EnvironmentManager(self.ctx.workspace_dir, analysis_input.environment)
+        env_mgr = self._env_manager(analysis_input)
         if env_mgr.enabled:
             self.ctx.emit_progress(
-                f"Bootstrapping {analysis_input.environment.manager} environment "
+                f"Bootstrapping {env_mgr.resolved_manager} environment "
                 f"in {self.ctx.workspace_dir}..."
             )
             env_mgr.bootstrap()

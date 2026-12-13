@@ -11,19 +11,28 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from orchestrator.cli import main as cli_main
 from orchestrator.environment import (
     EnvironmentManager,
     WorkspaceEnvironmentError,
     add_command,
     detect_manager,
     lock_hash_for,
+    resolve_manager,
     run_prefix,
 )
 from orchestrator.harness_adapter.base import WorkspaceContext, build_hep_env
 from orchestrator.hep_run import env_main, run_main
-from orchestrator.schemas import EnvironmentSpec
-from orchestrator.state_machine import GitProvenanceManager
+from orchestrator.schemas import (
+    AnalysisInput,
+    EnvironmentSpec,
+    McpServersConfig,
+    ThresholdsConfig,
+)
+from orchestrator.state_machine import GitProvenanceManager, OrchestratorEngine
+from orchestrator.state_machine.roles import RoleRunner
 from orchestrator.telemetry import ProvenanceLogger
+from tests.conftest import REPO_ROOT, mock_harnesses
 
 FAKE_PIXI = """#!/usr/bin/env bash
 # Minimal pixi stand-in: `install`/`add` write a lock; `run` execs the trailing command.
@@ -212,3 +221,127 @@ def test_p0_hep_run_prepends_workspace_src_to_pythonpath(ws: Path, monkeypatch) 
         env=_hep_env(ws),
     )
     assert res.exit_code == 0
+
+
+def _touch_bin(bin_dir: Path, name: str) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    exe = bin_dir / name
+    exe.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+
+
+@pytest.mark.parametrize(
+    ("bins", "is_mock", "existing_uv", "expected"),
+    [
+        (["pixi", "uv"], False, False, "pixi"),
+        (["uv"], False, False, "uv"),
+        ([], False, False, "error"),
+        ([], True, False, "none"),
+        (["pixi"], False, True, "uv"),
+    ],
+)
+def test_auto_environment_resolution_and_uv_dependencies_guard(
+    ws: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bins: list[str],
+    is_mock: bool,
+    existing_uv: bool,
+    expected: str,
+) -> None:
+    bin_dir = tmp_path / "empty_bin"
+    bin_dir.mkdir()
+    for name in bins:
+        _touch_bin(bin_dir, name)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    if existing_uv:
+        (ws / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+
+    spec = EnvironmentSpec()
+    assert spec.manager == "auto"
+    if expected == "error":
+        with pytest.raises(WorkspaceEnvironmentError, match="neither 'pixi' nor 'uv'"):
+            resolve_manager(ws, spec, is_mock=is_mock)
+    else:
+        assert resolve_manager(ws, spec, is_mock=is_mock) == expected
+
+    bad_uv = EnvironmentManager(
+        ws, EnvironmentSpec(manager="uv", dependencies=["python>=3.12", "root"])
+    )
+    with pytest.raises(WorkspaceEnvironmentError, match="pypi_dependencies"):
+        bad_uv.render_manifest()
+
+
+def test_engine_fails_before_planning_when_env_manager_missing(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", "/nonexistent")
+    hcfg = mock_harnesses()
+    hcfg.roles["lead_architect"].adapter = "claude_code"
+    llm_calls = 0
+
+    def fail_if_called(*_a, **_kw):
+        nonlocal llm_calls
+        llm_calls += 1
+        raise AssertionError("LLM should not be invoked when env manager is missing")
+
+    monkeypatch.setattr(RoleRunner, "invoke", fail_if_called)
+    eng = OrchestratorEngine(
+        repo_root=REPO_ROOT,
+        workspace_dir=ws,
+        harnesses_config=hcfg,
+        thresholds_config=ThresholdsConfig(),
+        mcp_config=McpServersConfig(),
+    )
+
+    for kwargs in (
+        {"goal": "g"},
+        {"goal": "g", "analysis_input": AnalysisInput(goal="g"), "planning_only": True},
+        {"goal": "g", "analysis_input": AnalysisInput(goal="g"), "stop_after": "plan"},
+    ):
+        with pytest.raises(WorkspaceEnvironmentError, match="neither 'pixi' nor 'uv'"):
+            eng.run(**kwargs)
+    assert llm_calls == 0
+
+
+def test_cli_default_workspace_derives_from_analysis_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    manifest = tmp_path / "in.yaml"
+    manifest.write_text(
+        "analysis_name: Z MuMu 2024\ngoal: Measure Z peak\n", encoding="utf-8"
+    )
+
+    res_auto = runner.invoke(
+        cli_main, ["run", "--input", str(manifest), "--adapter", "mock", "--mode", "gated"]
+    )
+    assert res_auto.exit_code == 0, res_auto.output
+    expected_ws = tmp_path / "workspace" / "Z_MuMu_2024"
+    assert (expected_ws / "DAG_PLAN.yaml").is_file()
+    assert "--workspace workspace/Z_MuMu_2024" in res_auto.stderr
+
+    custom_ws = tmp_path / "custom_dir"
+    res_explicit = runner.invoke(
+        cli_main,
+        [
+            "run", "--input", str(manifest), "--adapter", "mock",
+            "--planning-only", "--workspace", str(custom_ws),
+        ],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.output
+    assert (custom_ws / "DAG_PLAN.yaml").is_file()
+
+    res_goal = runner.invoke(
+        cli_main, ["run", "--goal", "Bare goal", "--adapter", "mock", "--stop-after", "plan"]
+    )
+    assert res_goal.exit_code == 0, res_goal.output
+    assert (tmp_path / "workspace" / "RESEARCH_REQUESTS.yaml").is_file()
+
+    bad_manifest = tmp_path / "bad.yaml"
+    bad_manifest.write_text("analysis_name: '..'\ngoal: Bad\n", encoding="utf-8")
+    res_bad = runner.invoke(
+        cli_main, ["run", "--input", str(bad_manifest), "--adapter", "mock"]
+    )
+    assert res_bad.exit_code != 0 and "Cannot derive workspace" in res_bad.output

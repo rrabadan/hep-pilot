@@ -26,3 +26,6 @@ datasets:
   - path: "examples/z_mumu_benchmark/data/events.json"
     tree: "Events"
     notes: "Synthetic 400-event Z->mumu benchmark dataset"
+
+environment:
+  manager: none
