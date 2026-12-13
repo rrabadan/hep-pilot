@@ -29,6 +29,7 @@ datasets:
 #    tree: "DecayTree"
 #    blinded: true
 #    blinded_view: "/ABS/PATH/TO/datasets/sideband.root"
+#    blinding_rules: "Optional policy restrictions forwarded verbatim to the profiler."
 
 environment:
   manager: auto

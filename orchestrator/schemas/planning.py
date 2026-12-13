@@ -54,6 +54,7 @@ class DatasetInput(BaseModel):
     blinded: bool = False
     blinded_view: str | None = None
     aliases: list[str] = Field(default_factory=list)
+    blinding_rules: str = ""
 
     @model_validator(mode="after")
     def _validate_blinded_view(self) -> DatasetInput:

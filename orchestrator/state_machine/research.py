@@ -12,6 +12,7 @@ from orchestrator.harness_adapter import (
 )
 from orchestrator.repo_state import RepoState
 from orchestrator.schemas import (
+    AnalysisInput,
     DecisionLogEntry,
     ResearchRequests,
     load_research_requests,
@@ -53,6 +54,26 @@ def expected_gather_outputs(
     if has_datasets or profiler_data_paths(ctx, requests):
         expected.append(ws / "DATA_PROFILE.md")
     return expected
+
+
+def dataset_blinding_rules(analysis_input: AnalysisInput | None) -> list[str]:
+    """Collect authoritative blinding rules declared in ANALYSIS_INPUT.yaml."""
+    if analysis_input is None:
+        return []
+    rules: list[str] = []
+    for ds in analysis_input.datasets:
+        target = (ds.blinded_view or "<blinded>") if ds.blinded else ds.path
+        explicit = ds.blinding_rules.strip()
+        if explicit:
+            rules.append(f"- `{target}`: {explicit}")
+        elif ds.blinded:
+            view_note = (
+                f" inspect only `blinded_view` (`{ds.blinded_view}`)."
+                if ds.blinded_view
+                else " do not inspect any blinded files."
+            )
+            rules.append(f"- `{target}`: dataset is strictly `blinded: true`;{view_note}")
+    return rules
 
 
 def list_briefs(ctx: RunContext) -> list[Path]:
@@ -182,6 +203,7 @@ def gather_evidence(
     requests: ResearchRequests,
     repo_states: dict[str, RepoState],
     *,
+    analysis_input: AnalysisInput | None = None,
     reuse_finished: bool = False,
 ) -> list[Path]:
     """Parallel gather step: Literature Scouts, Code-Archaeologists, Data Profiler.
@@ -245,15 +267,30 @@ def gather_evidence(
     profile = requests.data_profile_request
     profiler_paths = profiler_data_paths(ctx, requests)
     if profiler_paths:
+        rules = dataset_blinding_rules(analysis_input)
+        profiler_prompt = (
+            f"Inspect paths={profiler_paths}, trees={profile.expected_trees}. "
+            "Write your profile to `DATA_PROFILE.md`."
+        )
+        if rules:
+            profiler_prompt += (
+                "\nMandatory blinding rules from ANALYSIS_INPUT.yaml "
+                "(authoritative — never loosen):\n" + "\n".join(rules)
+            )
+        if profile.notes.strip():
+            profiler_prompt += (
+                "\nArchitect notes (may only tighten, never loosen, the blinding rules above): "
+                f"{profile.notes.strip()}"
+            )
         tasks.append(
             (
                 "sub_data_profiler",
                 task(
                     "sub_data_profiler",
                     "planning_data_profile",
-                    f"Inspect paths={profiler_paths}, trees={profile.expected_trees}. "
-                    "Write your profile to `DATA_PROFILE.md`.",
+                    profiler_prompt,
                     data_paths=profiler_paths,
+                    blinding_rules=rules,
                     output_path="DATA_PROFILE.md",
                 ),
             )
