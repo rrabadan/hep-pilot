@@ -23,6 +23,7 @@ class NodeStatus(str, Enum):
 
     PENDING = "pending"
     RUNNING = "running"
+    AWAITING_JOB = "awaiting_job"
     TIER1_GATE = "tier1_gate"
     TIER2_REVIEW = "tier2_review"
     APPROVED = "approved"
@@ -174,7 +175,10 @@ class DagPlan(BaseModel):
         return order
 
     def ready_nodes(self) -> list[DagNode]:
-        """Return pending nodes whose dependencies are all approved."""
+        """Return pending nodes whose dependencies are all approved.
+
+        Excludes `AWAITING_JOB` nodes and their descendants automatically.
+        """
         approved = {n.id for n in self.nodes if n.status == NodeStatus.APPROVED}
         return [
             n

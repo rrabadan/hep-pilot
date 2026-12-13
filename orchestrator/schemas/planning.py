@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import re
 from pathlib import Path
 from typing import Literal
@@ -52,25 +53,36 @@ class DatasetInput(BaseModel):
     notes: str = ""
     blinded: bool = False
     blinded_view: str | None = None
+    aliases: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_blinded_view(self) -> DatasetInput:
         if self.blinded_view is not None:
             stripped = self.blinded_view.strip()
             self.blinded_view = stripped or None
+        self.aliases = [a.strip() for a in self.aliases if a.strip()]
         if self.blinded_view is not None and not self.blinded:
             raise ValueError("DatasetInput.blinded_view is only valid when blinded=True.")
+        if self.aliases and not self.blinded:
+            raise ValueError("DatasetInput.aliases is only valid when blinded=True.")
         if self.blinded:
-            cleaned = self.path.strip()
-            if (
-                cleaned != BLINDED_PATH_PLACEHOLDER
-                and not is_remote_uri(cleaned)
-                and not Path(cleaned).expanduser().is_absolute()
-            ):
-                raise ValueError(
-                    f"Blinded dataset path '{self.path}' must be an absolute path "
-                    "(or remote URI)."
-                )
+            for item, label in ((self.path, "path"), *(
+                (alias, "alias") for alias in self.aliases
+            )):
+                cleaned = item.strip()
+                if cleaned == BLINDED_PATH_PLACEHOLDER:
+                    continue
+                if is_remote_uri(cleaned):
+                    if glob.has_magic(cleaned):
+                        raise ValueError(
+                            f"Blinded remote URI '{item}' must be a concrete URI prefix "
+                            "without wildcards."
+                        )
+                elif not Path(cleaned).expanduser().is_absolute():
+                    raise ValueError(
+                        f"Blinded dataset {label} '{item}' must be an absolute path "
+                        "(or remote URI)."
+                    )
             if (
                 self.blinded_view is not None
                 and not is_remote_uri(self.blinded_view)
@@ -114,9 +126,10 @@ class AnalysisInput(BaseModel):
         visible: list[tuple[str, Path]] = []
         for ds in self.datasets:
             if ds.blinded:
-                bounds = local_dataset_bounds(ds.path, base)
-                if bounds is not None:
-                    blinded.append((ds.path, bounds[0], bounds[1]))
+                for raw_blind in (ds.path, *ds.aliases):
+                    bounds = local_dataset_bounds(raw_blind, base)
+                    if bounds is not None:
+                        blinded.append((raw_blind, bounds[0], bounds[1]))
                 if ds.blinded_view:
                     view_bounds = local_dataset_bounds(ds.blinded_view, base)
                     if view_bounds is not None:
@@ -137,11 +150,12 @@ class AnalysisInput(BaseModel):
 
 
 def redact_analysis_input(manifest: AnalysisInput) -> AnalysisInput:
-    """Return a copy of `manifest` with blinded dataset paths replaced by `<blinded>`."""
+    """Return a copy of `manifest` with blinded dataset paths/aliases replaced by `<blinded>`."""
     copy = manifest.model_copy(deep=True)
     for ds in copy.datasets:
         if ds.blinded:
             ds.path = BLINDED_PATH_PLACEHOLDER
+            ds.aliases = [BLINDED_PATH_PLACEHOLDER for _ in ds.aliases]
     return copy
 
 

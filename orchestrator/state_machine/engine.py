@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from pathlib import Path
 
 from orchestrator.environment import EnvironmentManager
 from orchestrator.harness_adapter import (
+    AgentResult,
     MockHandler,
 )
 from orchestrator.mcp_client import McpToolClient
@@ -15,6 +17,8 @@ from orchestrator.schemas import (
     AnalysisInput,
     DagNode,
     DagPlan,
+    DecisionLogEntry,
+    GateDecision,
     HarnessesConfig,
     McpServersConfig,
     NodeStatus,
@@ -26,21 +30,21 @@ from orchestrator.schemas import (
     parse_regression_tickets,
     save_dag_plan,
 )
+from orchestrator.state_machine.amendment import AmendmentHandler
 from orchestrator.state_machine.context import RunContext
-from orchestrator.state_machine.node_runner import (
-    _POST_REVIEW_HALT_VERDICTS,
-    NodeRunnerMixin,
-    _halt,
-)
+from orchestrator.state_machine.executor import POST_REVIEW_HALT_VERDICTS, Executor
+from orchestrator.state_machine.jobs import JobHandler
+from orchestrator.state_machine.node_runner import NodeRunner
 from orchestrator.state_machine.planning import PlanningRunner
-from orchestrator.state_machine.regression import RegressionMixin
+from orchestrator.state_machine.regression import RegressionHandler
 from orchestrator.state_machine.roles import RoleRunner
+from orchestrator.state_machine.routing import Outcome, Retry
 from orchestrator.telemetry import (
     DEFAULT_MAX_FULL_HASH_BYTES,
 )
 
 
-class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
+class OrchestratorEngine:
     """Deterministic control-plane state machine for HEP autonomous analyses."""
 
     def __init__(
@@ -59,6 +63,7 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         command_str: str = "hep-pilot run",
         progress_callback: Callable[[str], None] | None = None,
         max_full_hash_bytes: int = DEFAULT_MAX_FULL_HASH_BYTES,
+        poll_sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.ctx = RunContext(
             repo_root=repo_root,
@@ -75,8 +80,14 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
             progress_callback=progress_callback,
             max_full_hash_bytes=max_full_hash_bytes,
         )
+        self._poll_sleep_fn = poll_sleep_fn
         self.roles = RoleRunner(self.ctx)
         self.planning = PlanningRunner(self.ctx, self.roles)
+        self.jobs = JobHandler(self.ctx)
+        self.regression = RegressionHandler(self.ctx, cancel_job=self.jobs.cancel_node)
+        self.amendment = AmendmentHandler(self.ctx, self.roles)
+        self.executor = Executor(self.ctx, self.regression, self.amendment)
+        self.node_runner = NodeRunner(self.ctx, self.roles, self.executor, self.jobs)
 
     @property
     def total_cost_usd(self) -> float:
@@ -110,7 +121,9 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
             if snapshot.is_file():
                 analysis_input = load_analysis_input(snapshot)
         if analysis_input is not None and any(
-            ds.path.strip() == BLINDED_PATH_PLACEHOLDER for ds in analysis_input.datasets
+            ds.path.strip() == BLINDED_PATH_PLACEHOLDER
+            or any(a.strip() == BLINDED_PATH_PLACEHOLDER for a in ds.aliases)
+            for ds in analysis_input.datasets
         ):
             raise ValueError(
                 "Workspace ANALYSIS_INPUT.yaml has redacted blinded dataset path(s); "
@@ -175,16 +188,16 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                     node.id in self.ctx.approved_gates
                     and node.status == NodeStatus.HALTED_HUMAN_GATE
                 ):
-                    last_entry = self._last_decision_entry(node.id)
+                    last_entry = self.node_runner.last_decision_entry(node.id)
                     last_verdict = last_entry.get("tier2_verdict") if last_entry else None
-                    if last_verdict in _POST_REVIEW_HALT_VERDICTS:
+                    if last_verdict in POST_REVIEW_HALT_VERDICTS:
                         raw_citations = last_entry.get("citations") if last_entry else None
                         ticket_ids = (
                             [str(c) for c in raw_citations if c]
                             if isinstance(raw_citations, list)
                             else []
                         )
-                        self._resume_post_review_approval(
+                        self.node_runner.resume_post_review_approval(
                             plan=plan,
                             node=node,
                             dag_path=dag_path,
@@ -216,6 +229,9 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
         if analysis_input is not None:
             for ds in analysis_input.datasets:
                 self.ctx.register_data_target(ds.path, blinded=ds.blinded)
+                if ds.blinded:
+                    for alias in ds.aliases:
+                        self.ctx.register_data_target(alias, blinded=True)
                 if ds.blinded_view:
                     self.ctx.register_data_target(
                         ds.blinded_view, blinded=False, blinded_view=True
@@ -285,6 +301,90 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
             f"approve with: {approve_cmd}"
         )
 
+    def _poll_awaiting_nodes(
+        self,
+        plan: DagPlan,
+        dag_path: Path,
+        spec_path: Path,
+        tickets_path: Path,
+    ) -> tuple[bool, int]:
+        """Poll all `AWAITING_JOB` nodes once. Returns `(handled_transition, min_poll_seconds)`."""
+        min_poll = 120
+        has_running = False
+        for node in [n for n in plan.nodes if n.status == NodeStatus.AWAITING_JOB]:
+            handle, res, timed_out = self.jobs.poll_node(node.id)
+            if res.state == "running":
+                has_running = True
+                if handle is not None:
+                    min_poll = min(min_poll, handle.poll_interval_seconds)
+                continue
+
+            if res.state == "succeeded" and handle is not None:
+                self.jobs.record_completion(
+                    node.id, handle, exit_code=res.exit_code, timed_out=False
+                )
+                self.ctx.decision_logger.log(
+                    DecisionLogEntry(
+                        node_id=node.id,
+                        agent_role="orchestrator",
+                        proposal=res.summary,
+                        citations=[handle.job_id],
+                        tier2_verdict="job_succeeded",
+                    )
+                )
+                self.ctx.emit_progress(
+                    f"[{node.id}] job {handle.job_id} finished (exit_code=0); "
+                    "starting collect turn"
+                )
+                self.node_runner.run_node(
+                    plan=plan,
+                    node=node,
+                    dag_path=dag_path,
+                    spec_path=spec_path,
+                    tickets_path=tickets_path,
+                    collect_handle=handle,
+                )
+                return True, min_poll
+
+            verdict = "job_timed_out" if timed_out else "job_failed"
+            reason = res.summary
+            if handle is not None:
+                self.jobs.record_completion(
+                    node.id, handle, exit_code=res.exit_code, timed_out=timed_out
+                )
+                self.ctx.decision_logger.log(
+                    DecisionLogEntry(
+                        node_id=node.id,
+                        agent_role="orchestrator",
+                        proposal=res.summary,
+                        citations=[handle.job_id],
+                        tier2_verdict=verdict,
+                    )
+                )
+                log_tail = self.jobs.fetch_logs(node.id, handle)
+                reason = f"{res.summary}\n--- job log tail ---\n{log_tail}"
+
+            phase_dir = self.ctx.workspace_dir / "phases" / node.id
+            fail_res = AgentResult(success=False, summary=res.summary, error=reason)
+            self.executor.apply(
+                Retry(reason=reason),
+                plan=plan,
+                node=node,
+                dag_path=dag_path,
+                spec_path=spec_path,
+                tickets_path=tickets_path,
+                phase_dir=phase_dir,
+                review_path=phase_dir / f"REVIEW_{node.id}.md",
+                prev_snapshot=None,
+                outcome=Outcome(tier1=GateDecision.RETRY, tier1_rationale=reason),
+                rev_res=fail_res,
+                impl_res=fail_res,
+                confidence=0.0,
+                deliverable_paths=[],
+            )
+            return True, min_poll
+        return False, (min_poll if has_running else 120)
+
     def _run_dag_loop(
         self,
         plan: DagPlan,
@@ -295,12 +395,19 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
 
         while not plan.is_complete():
             self.ctx.check_budget()
-            methodology_text = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
+            handled, min_poll = self._poll_awaiting_nodes(plan, dag_path, spec_path, tickets_path)
+            if handled:
+                continue
+
             ready = plan.ready_nodes()
             if not ready:
                 halted = [n.id for n in plan.nodes if n.status == NodeStatus.HALTED_HUMAN_GATE]
                 if halted:
                     return plan
+                awaiting = [n.id for n in plan.nodes if n.status == NodeStatus.AWAITING_JOB]
+                if awaiting:
+                    self._poll_sleep_fn(min_poll)
+                    continue
                 failed = [n.id for n in plan.nodes if n.status == NodeStatus.FAILED]
                 raise RuntimeError(
                     f"DAG stalled with no ready nodes. Failed={failed}, Halted={halted}"
@@ -313,8 +420,7 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 and node.id not in self.ctx.approved_gates
             ):
                 halt_summary = self._build_gate_halt_summary(plan, node, tickets_path)
-                _halt(
-                    self.ctx,
+                self.executor.halt(
                     plan,
                     node,
                     dag_path,
@@ -325,12 +431,11 @@ class OrchestratorEngine(NodeRunnerMixin, RegressionMixin):
                 )
                 return plan
 
-            self._execute_single_node(
+            self.node_runner.run_node(
                 plan=plan,
                 node=node,
                 dag_path=dag_path,
                 spec_path=spec_path,
-                methodology_text=methodology_text,
                 tickets_path=tickets_path,
             )
 

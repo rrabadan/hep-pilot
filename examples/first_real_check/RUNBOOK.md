@@ -72,7 +72,7 @@ missing or BLOCKED sub-agents run again. `--allow-blocked` overrides the stop.
 2. `research_briefs/` — citations carry real page numbers (`[doc_id §…]`), not invented ones.
 3. `DATA_PROFILE.md` — real branch names and event counts.
 4. `METHODOLOGY_SPEC.md` + `DAG_PLAN.yaml` — sensible, and every number cited.
-5. `phases/<node>/commands.jsonl` — what the implementer actually ran; `REVIEW_<node>.md` — did the reviewer catch anything real?
+5. `phases/<node>/commands.jsonl` — what the implementer actually ran (long toy/fit runs use `hep-run --detach` -> `awaiting_job` -> `run_detached_done`, resumable mid-wait with `--resume`); `REVIEW_<node>.md` — did the reviewer catch anything real?
 6. `logs/` (git-excluded) — raw transcripts for every agent turn; `provenance.jsonl` — `env_lock_hash` present.
 
 ## Known gaps for this check

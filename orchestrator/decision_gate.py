@@ -62,7 +62,15 @@ def _inspect_commands_log(
             rec = json.loads(stripped)
         except json.JSONDecodeError:
             continue
-        if not isinstance(rec, dict) or str(rec.get("kind", "run")) != "run":
+        if not isinstance(rec, dict):
+            continue
+        kind = str(rec.get("kind", "run"))
+        if kind == "attempt_reset":
+            has_passing_run = False
+            latest_run_failed = False
+            has_blinding_violation = False
+            continue
+        if kind not in ("run", "run_detached", "run_detached_done"):
             continue
         if cutoff is not None:
             ts = _parse_iso_epoch(rec.get("timestamp"))
@@ -70,6 +78,8 @@ def _inspect_commands_log(
                 continue
         if bool(rec.get("blinding_violation", False)):
             has_blinding_violation = True
+        if kind == "run_detached":
+            continue
         passed = (not bool(rec.get("timed_out", False))) and (rec.get("exit_code") == 0)
         if passed:
             has_passing_run = True

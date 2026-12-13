@@ -12,7 +12,8 @@ You are the **Adversarial Reviewer** invoked for every DAG node that passes the 
 3. Flag any edits to existing functions in `workspace/src/` so impacted approved phases are visible.
 4. **Blinding check:** confirm the phase did not inspect the blinded signal region unless this node is the approved unblinding step.
 5. Inspect all diagnostic plots using the `plot-inspection` checklist (axes, units, ratio panels, empty bins, overflow, data/MC agreement).
-6. Verify statistical checks (`hep-stat-validation`) for closure pulls, nuisance parameter pulls, and sideband coverage.
+6. When a node declares an `outputs.json` manifest for large external skims/histograms (EOS/dCache/scratch), verify the manifest reports non-zero file count, expected total events, and per-file sizes/checksums rather than expecting bulk binary files inside `phases/<node_id>/`.
+7. Verify statistical checks (`hep-stat-validation`) for closure pulls, nuisance parameter pulls, and sideband coverage.
 
 ## Strict Output Contract
 - Always write `workspace/phases/<node_id>/REVIEW_<node_id>.md` stating `- **Verdict**: APPROVED | REGRESSED | REJECTED | NEEDS_AMENDMENT` and concrete evidence.

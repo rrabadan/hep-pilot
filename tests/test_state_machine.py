@@ -34,6 +34,7 @@ from orchestrator.schemas import (
 )
 from orchestrator.state_machine import ROLE_CAPABILITIES, GitProvenanceManager, OrchestratorEngine
 from orchestrator.state_machine import regression as reg_mod
+from orchestrator.state_machine.amendment import validate_spec_amendment
 from orchestrator.state_machine.context import RunContext
 from orchestrator.state_machine.prepare import write_library_catalog
 from orchestrator.state_machine.research import _blocked_outputs, _finished_turns
@@ -1132,7 +1133,6 @@ def test_p1a_spec_amendments_and_rollbacks(tmp_path: Path, case: str) -> None:
 def test_p1a_amendment_validation_guards(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     spec_path, dag_path = ws / "METHODOLOGY_SPEC.md", ws / "DAG_PLAN.yaml"
-    eng = make_engine(ws)
     ok_res = AgentResult(success=True, summary="ok")
     old_spec = "# Spec\n"
     n_a = DagNode(
@@ -1168,7 +1168,7 @@ def test_p1a_amendment_validation_guards(tmp_path: Path) -> None:
         if err_match != "not strictly appended":
             spec_path.write_text(old_spec + "## Amendment 1 (b)\n", encoding="utf-8")
         setup()
-        plan_out, err = eng._validate_spec_amendment(
+        plan_out, err = validate_spec_amendment(
             old_spec=old_spec, spec_path=spec_path, dag_path=dag_path, old_nodes_by_id=old_by_id,
             amend_res=(
                 AgentResult(success=False, summary="fail", error="fail")

@@ -59,6 +59,7 @@ class GuardrailsConfig(BaseModel):
     max_total_cost_usd: float = 25.0
     max_parallel_subagents: int = 4
     max_local_command_seconds: int = 1800
+    max_jobs_per_node: int = 5
 
 
 class ThresholdsConfig(BaseModel):

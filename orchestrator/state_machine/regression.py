@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from orchestrator.harness_adapter import AgentResult
 from orchestrator.schemas import (
@@ -16,6 +19,7 @@ from orchestrator.schemas import (
     parse_downstream_impact,
     save_dag_plan,
 )
+from orchestrator.state_machine.context import RunContext
 
 SNAPSHOT_MAX_FILE_BYTES: int = 50 * 1024 * 1024
 _TEXT_EXTENSIONS = frozenset({".md", ".yaml", ".yml", ".json", ".csv", ".txt", ".log"})
@@ -83,10 +87,22 @@ def snapshot_text_files(snapshot_dir: Path) -> list[Path]:
     )
 
 
-class RegressionMixin:
+TicketRoutingOutcome = Literal["full_invalidation", "in_place", "noop", "unknown_target"]
+
+
+class RegressionHandler:
     """Regression-ticket routing, non-destructive snapshots, and downstream impact checks."""
 
-    def _snapshot_and_reset_nodes(
+    def __init__(
+        self,
+        ctx: RunContext,
+        *,
+        cancel_job: Callable[[str], None] | None = None,
+    ) -> None:
+        self.ctx = ctx
+        self._cancel_job = cancel_job
+
+    def snapshot_and_reset_nodes(
         self,
         *,
         plan: DagPlan,
@@ -105,14 +121,29 @@ class RegressionMixin:
         skipped_all: list[str] = []
 
         for nid in node_ids:
+            n = plan.get_node(nid)
+            if n.status == NodeStatus.AWAITING_JOB and self._cancel_job is not None:
+                self._cancel_job(nid)
             phase_dir = self.ctx.workspace_dir / "phases" / nid
             if phase_dir.is_dir() and any(phase_dir.iterdir()):
                 skipped = _snapshot_phase(phase_dir, archive_dir / nid)
                 skipped_all.extend(f"{nid}/{rel}" for rel in skipped)
                 for stale in (phase_dir / f"REVIEW_{nid}.md", phase_dir / "smoke_test.log"):
                     stale.unlink(missing_ok=True)
+                cmds_log = phase_dir / "commands.jsonl"
+                if cmds_log.is_file():
+                    with cmds_log.open("a", encoding="utf-8") as fh:
+                        fh.write(
+                            json.dumps(
+                                {
+                                    "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+                                    "kind": "attempt_reset",
+                                    "node_id": nid,
+                                }
+                            )
+                            + "\n"
+                        )
             self.ctx.approved_gates.discard(nid)
-            n = plan.get_node(nid)
             n.status = NodeStatus.REGRESSED
             if nid == target_id and descendant_reason is None:
                 n.last_error = (
@@ -133,7 +164,7 @@ class RegressionMixin:
         save_dag_plan(plan, dag_path)
         return skipped_all
 
-    def _apply_ticket_routing(
+    def route_tickets(
         self,
         *,
         plan: DagPlan,
@@ -144,27 +175,15 @@ class RegressionMixin:
         dag_path: Path,
         confidence: float,
         rev_res: AgentResult,
-    ) -> bool:
+    ) -> TicketRoutingOutcome:
         """Route target side of new open tickets.
 
-        Returns True if a full invalidation (or unknown-target retry) already handled
-        the source node, or False so the caller can apply the source-side verdict.
+        Returns one of `"full_invalidation"`, `"in_place"`, `"noop"`, or `"unknown_target"`.
         """
         topo = plan.topological_order()
         valid_targets = [t for t in tickets if t.target_node in topo]
         if not valid_targets:
-            self._handle_retry(
-                plan=plan,
-                node=source_node,
-                dag_path=dag_path,
-                impl_res=rev_res,
-                confidence=confidence,
-                reason=(
-                    f"Regression ticket targeted unknown node(s): "
-                    f"{[t.target_node for t in tickets]}"
-                ),
-            )
-            return True
+            return "unknown_target"
 
         invalidating = [t for t in valid_targets if t.effective_invalidates_outputs()]
         full_invalidation = bool(invalidating)
@@ -180,7 +199,7 @@ class RegressionMixin:
             and rev_success
             and verdict == "approved"
         ):
-            return False
+            return "noop"
 
         target_node.regression_count += 1
         max_reg = self.ctx.thresholds_config.guardrails.max_regressions_per_node
@@ -201,7 +220,7 @@ class RegressionMixin:
         else:
             affected_ids = [target_node.id]
 
-        skipped = self._snapshot_and_reset_nodes(
+        skipped = self.snapshot_and_reset_nodes(
             plan=plan,
             node_ids=affected_ids,
             target_id=target_node.id,
@@ -228,9 +247,9 @@ class RegressionMixin:
             f"({primary.ticket_id}, {mode_label}; reset {len(affected_ids)} node(s): "
             f"{', '.join(affected_ids)}{skip_note})"
         )
-        return full_invalidation
+        return "full_invalidation" if full_invalidation else "in_place"
 
-    def _handle_inplace_approval_impact(
+    def handle_inplace_approval_impact(
         self,
         *,
         plan: DagPlan,
@@ -255,7 +274,7 @@ class RegressionMixin:
                 to_reset = [
                     nid for nid in descendants if plan.get_node(nid).status != NodeStatus.FAILED
                 ]
-                skipped = self._snapshot_and_reset_nodes(
+                skipped = self.snapshot_and_reset_nodes(
                     plan=plan,
                     node_ids=to_reset,
                     target_id=node.id,
