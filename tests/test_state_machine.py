@@ -1453,129 +1453,80 @@ def test_gather_missing_outputs_blocks_and_skips_marker(tmp_path: Path) -> None:
 def test_partial_freshness_and_approve_gate_resets_retries_and_commands(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     make_plan(
-        ws,
-        [DagNode(id="mva", name="MVA", description="m", deliverables=["mva.json", "models"])],
+        ws, [DagNode(id="mva", name="MVA", description="m", deliverables=["mva.json", "models"])]
     )
     phase = ws / "phases" / "mva"
-    phase.mkdir(parents=True)
-    (phase / "models").mkdir()
+    (phase / "models").mkdir(parents=True)
     (phase / "models" / "f0.cbm").write_text("m0", encoding="utf-8")
     old = time.time() - 30.0
     os.utime(phase / "models" / "f0.cbm", (old, old))
     os.utime(phase / "models", (old, old))
-
-    attempt = [0]
-
-    def impl_h(role_prompt, ctx, skills, mcps):
-        attempt[0] += 1
-        if attempt[0] == 1:
-            # First attempt fails Tier-1 in gated mode -> HALTED_HUMAN_GATE with retries=0 or >0
-            return AgentResult(success=False, summary="boom", error="boom")
-        # After --approve-gate resume, only mva.json + smoke_test.log are refreshed; models/ reused
-        (phase / "mva.json").write_text('{"wp": 0.9}', encoding="utf-8")
-        (phase / "smoke_test.log").write_text("ok", encoding="utf-8")
-        return AgentResult(success=True, summary="ok", citations=["doc §1"])
-
-    def rev_h(role_prompt, ctx, skills, mcps):
-        write_review(ws, "mva", "APPROVED")
-        return AgentResult(success=True, summary="approved")
-
     plan = load_dag_plan(ws / "DAG_PLAN.yaml")
     plan.get_node("mva").retries = 2
     save_dag_plan(plan, ws / "DAG_PLAN.yaml")
     (phase / "commands.jsonl").write_text(
         json.dumps({"timestamp": "2026-12-13T00:00:00+00:00", "kind": "run", "exit_code": 1})
-        + "\n",
-        encoding="utf-8",
+        + "\n", encoding="utf-8",
     )
+    attempt, base_impl = [0], make_impl(ws, {"mva": "mva.json"})
 
-    eng = make_engine(
-        ws, mode="gated", handlers={"implementer": impl_h, "adversarial_reviewer": rev_h}
-    )
+    def impl_h(*args):
+        attempt[0] += 1
+        if attempt[0] == 1:
+            return AgentResult(success=False, summary="boom", error="boom")
+        return base_impl(*args)
+
+    eng = make_engine(ws, mode="gated", handlers={
+        "implementer": impl_h,
+        "adversarial_reviewer": lambda *a: write_review(ws, "mva", "APPROVED")
+        and AgentResult(success=True, summary="approved"),
+    })
     halted = eng.run(goal="g", resume=True)
     assert halted is not None and halted.get_node("mva").status == NodeStatus.HALTED_HUMAN_GATE
     assert halted.get_node("mva").retries == 2
-
     resumed = eng.run(goal="g", resume=True, approved_gates={"mva"})
+    assert resumed is not None and resumed.is_complete() and resumed.get_node("mva").retries == 0
+    assert any(
+        json.loads(ln).get("kind") == "attempt_reset"
+        for ln in (phase / "commands.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+
+
+@pytest.mark.parametrize(
+    ("fail_role", "expected_status", "expected_impl_calls"),
+    [("adversarial_reviewer", NodeStatus.TIER2_REVIEW, 1), ("implementer", NodeStatus.RUNNING, 2)],
+)
+def test_rate_limit_leaves_inflight_status_and_resumes(
+    tmp_path: Path, fail_role: str, expected_status: NodeStatus, expected_impl_calls: int
+) -> None:
+    ws = tmp_path / "ws"
+    make_plan(ws, [DagNode(id="n", name="N", description="n", deliverables=["n.json"])])
+    calls = {"implementer": 0, "adversarial_reviewer": 0}
+    base_impl = make_impl(ws, {"n": "n.json"})
+
+    def make_role(role: str):
+        def _handler(*args):
+            calls[role] += 1
+            if calls[role] == 1 and role == fail_role:
+                return AgentResult(
+                    success=False, summary="limit", error="You've hit your 5-hour limit",
+                    metadata={"rate_limited": True},
+                )
+            if role == "implementer":
+                return base_impl(*args)
+            write_review(ws, "n", "APPROVED")
+            return AgentResult(success=True, summary="approved")
+        return _handler
+
+    eng = make_engine(ws, mode="autonomous", handlers={
+        "implementer": make_role("implementer"),
+        "adversarial_reviewer": make_role("adversarial_reviewer"),
+    })
+    paused = eng.run(goal="g", resume=True)
+    assert paused is not None and paused.get_node("n").status == expected_status
+    assert paused.get_node("n").retries == 0
+    assert load_dag_plan(ws / "DAG_PLAN.yaml").get_node("n").status == expected_status
+
+    resumed = eng.run(goal="g", resume=True)
     assert resumed is not None and resumed.is_complete()
-    assert resumed.get_node("mva").retries == 0
-    cmds = [
-        json.loads(line)
-        for line in (phase / "commands.jsonl").read_text(encoding="utf-8").splitlines()
-    ]
-    assert any(r.get("kind") == "attempt_reset" for r in cmds)
-
-
-def test_rate_limit_leaves_inflight_status_and_resumes(tmp_path: Path) -> None:
-    # 1. reviewer hits quota -> node stays TIER2_REVIEW (retries=0); plain resume finishes review
-    ws1 = tmp_path / "ws_rev"
-    make_plan(ws1, [DagNode(id="mva", name="MVA", description="m", deliverables=["mva.json"])])
-    calls = {"impl": 0, "rev": 0}
-
-    def impl1(role_prompt, ctx, skills, mcps):
-        calls["impl"] += 1
-        out = ws1 / "phases" / "mva"
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "mva.json").write_text('{"wp": 0.9}', encoding="utf-8")
-        (out / "smoke_test.log").write_text("ok", encoding="utf-8")
-        return AgentResult(success=True, summary="ok", citations=["doc §1"])
-
-    def rev1(role_prompt, ctx, skills, mcps):
-        calls["rev"] += 1
-        if calls["rev"] == 1:
-            return AgentResult(
-                success=False,
-                summary="You've hit your 5-hour limit",
-                error="You've hit your 5-hour limit · out of usage credits",
-                metadata={"rate_limited": True},
-            )
-        write_review(ws1, "mva", "APPROVED")
-        return AgentResult(success=True, summary="approved")
-
-    eng1 = make_engine(
-        ws1, mode="autonomous", handlers={"implementer": impl1, "adversarial_reviewer": rev1}
-    )
-    paused1 = eng1.run(goal="g", resume=True)
-    assert paused1 is not None
-    assert paused1.get_node("mva").status == NodeStatus.TIER2_REVIEW
-    assert paused1.get_node("mva").retries == 0
-    assert load_dag_plan(ws1 / "DAG_PLAN.yaml").get_node("mva").status == NodeStatus.TIER2_REVIEW
-
-    resumed1 = eng1.run(goal="g", resume=True)
-    assert resumed1 is not None and resumed1.is_complete()
-    assert calls == {"impl": 1, "rev": 2}
-
-    # 2. implementer hits quota -> node stays RUNNING (retries=0); plain resume re-runs it
-    ws2 = tmp_path / "ws_impl"
-    make_plan(ws2, [DagNode(id="sel", name="Sel", description="s", deliverables=["sel.json"])])
-    impl2_calls = [0]
-
-    def impl2(role_prompt, ctx, skills, mcps):
-        impl2_calls[0] += 1
-        if impl2_calls[0] == 1:
-            return AgentResult(
-                success=False, summary="limit", error="rate_limit_error",
-                metadata={"rate_limited": True},
-            )
-        out = ws2 / "phases" / "sel"
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "sel.json").write_text('{"n": 10}', encoding="utf-8")
-        (out / "smoke_test.log").write_text("ok", encoding="utf-8")
-        return AgentResult(success=True, summary="ok", citations=["doc §1"])
-
-    eng2 = make_engine(
-        ws2,
-        mode="autonomous",
-        handlers={
-            "implementer": impl2,
-            "adversarial_reviewer": lambda *a: write_review(ws2, "sel", "APPROVED")
-            and AgentResult(success=True, summary="approved"),
-        },
-    )
-    paused2 = eng2.run(goal="g", resume=True)
-    assert paused2 is not None
-    assert paused2.get_node("sel").status == NodeStatus.RUNNING
-    assert paused2.get_node("sel").retries == 0
-
-    resumed2 = eng2.run(goal="g", resume=True)
-    assert resumed2 is not None and resumed2.is_complete() and impl2_calls[0] == 2
+    assert calls["implementer"] == expected_impl_calls
