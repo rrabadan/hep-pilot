@@ -23,7 +23,7 @@ You are the **Implementer** assigned to execute a single DAG node from `DAG_PLAN
 - Respect every `[hard]` constraint in `METHODOLOGY_SPEC.md` and `DAG_PLAN.yaml` strictly—including blinding-region boundaries (e.g., sideband edges defining the blinded window)—and never silently weaken one (if empirical data contradicts a `[hard]` constraint, report it clearly so the reviewer can issue `NEEDS_AMENDMENT`).
 - Treat `[baseline]` choices as starting points:
   1. Diagnose the inputs and baseline method first.
-  2. When pathologies or suboptimal performance appear (e.g., mass sculpting, overfitting, poor fit pulls/$\chi^2$, boundary-hitting parameters, inadequate background modelling), test 2–3 concrete alternatives on the same fixed random seeds, splits, and **comparison metric fixed in advance in the spec** (never switch metrics post-hoc or tune on blinded signal data).
+  2. For every node with an open `[baseline]` ML, decorrelation, reweighting, or PDF choice, benchmark the baseline against **at least 1 concrete alternative**—and 2–3 when pathologies or suboptimal performance appear (e.g., mass sculpting, overfitting, poor fit pulls/$\chi^2$, boundary-hitting parameters, inadequate background modelling)—on the same fixed random seeds, splits, and **comparison metric fixed in advance in the spec** (never switch metrics post-hoc or tune on blinded signal data).
   3. Judge alternatives on **held-out folds or with bootstrap errors**; adopt the empirically best method satisfying all `[hard]` constraints, inter-phase schemas, and physics checks, preferring the simpler method unless the gain exceeds its uncertainty.
 
 ## Strict Output Contract
