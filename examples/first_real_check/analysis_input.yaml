@@ -35,4 +35,4 @@ environment:
   manager: auto
   channels: [conda-forge]
   dependencies: ["python>=3.12,<3.14", "numpy", "scipy", "matplotlib", "pyyaml"]
-  pypi_dependencies: ["uproot>=5", "awkward>=2", "hist"]
+  pypi_dependencies: ["uproot>=5", "awkward>=2", "hist", "mplhep"]

@@ -339,13 +339,16 @@ def test_load_research_requests_rejects_missing_bad_or_duplicate_ids(tmp_path: P
 
 
 def test_p1a_blinding_schema_validation(tmp_path: Path) -> None:
-    # 1. requires_unblinded_data without own human_gate is rejected
+    # 1. requires_unblinded_data without own human_gate, missing gate_reason, or post-unblinding
+    # analysis nodes are rejected
     with pytest.raises(ValueError, match="human_gate=True"):
         DagPlan(
             analysis_name="t",
             goal="g",
             nodes=[
-                DagNode(id="gate", name="G", description="G", human_gate=True),
+                DagNode(
+                    id="gate", name="G", description="G", human_gate=True, gate_reason="Approve"
+                ),
                 DagNode(
                     id="unblind",
                     name="U",
@@ -355,6 +358,49 @@ def test_p1a_blinding_schema_validation(tmp_path: Path) -> None:
                 ),
             ],
         )
+    for bad_reason in (None, "   "):
+        with pytest.raises(ValueError, match="gate_reason"):
+            DagPlan(
+                analysis_name="t",
+                goal="g",
+                nodes=[
+                    DagNode(
+                        id="gate",
+                        name="G",
+                        description="G",
+                        human_gate=True,
+                        gate_reason=bad_reason,
+                    )
+                ],
+            )
+    for bad_nodes in (
+        [
+            DagNode(
+                id="unblind",
+                name="U",
+                description="U",
+                human_gate=True,
+                gate_reason="Unblind",
+                requires_unblinded_data=True,
+            ),
+            DagNode(id="systematics", name="S", description="S", depends_on=["unblind"]),
+            DagNode(id="result", name="R", description="R", depends_on=["systematics"]),
+        ],
+        [
+            DagNode(
+                id="unblind",
+                name="U",
+                description="U",
+                human_gate=True,
+                gate_reason="Unblind",
+                requires_unblinded_data=True,
+            ),
+            DagNode(id="result", name="R", description="R", depends_on=["unblind"]),
+            DagNode(id="extra", name="E", description="E", depends_on=["result"]),
+        ],
+    ):
+        with pytest.raises(ValueError, match="terminal 'result'"):
+            DagPlan(analysis_name="t", goal="g", nodes=bad_nodes)
 
     # 2. blinded_view without blinded=True is rejected; relative blinded paths are rejected
     with pytest.raises(ValueError, match="blinded=True"):
@@ -427,12 +473,14 @@ def test_p1a_blinding_schema_validation(tmp_path: Path) -> None:
         goal="g",
         nodes=[
             DagNode(id="sel", name="Sel", description="S"),
+            DagNode(id="systematics", name="Syst", description="Sy", depends_on=["sel"]),
             DagNode(
                 id="unblind",
                 name="Unblind",
                 description="U",
-                depends_on=["sel"],
+                depends_on=["systematics"],
                 human_gate=True,
+                gate_reason="Approve pre-unblinding systematics before unblinding",
                 requires_unblinded_data=True,
             ),
             DagNode(id="result", name="Result", description="R", depends_on=["unblind"]),

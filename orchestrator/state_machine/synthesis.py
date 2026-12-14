@@ -9,16 +9,52 @@ from orchestrator.harness_adapter import (
 )
 from orchestrator.schemas import (
     DecisionLogEntry,
+    ResearchRequests,
+    load_dag_plan,
+    load_research_requests,
 )
 from orchestrator.state_machine.context import RunContext, dedupe_existing_paths
-from orchestrator.state_machine.research import list_briefs
+from orchestrator.state_machine.research import brief_relpath, list_briefs
 from orchestrator.state_machine.roles import RoleRunner
 
 
-def synthesize(ctx: RunContext, roles: RoleRunner, goal: str, prepare_files: list[Path]) -> None:
+def _select_synthesis_briefs(
+    ctx: RunContext, requests: ResearchRequests | None
+) -> list[Path]:
+    """Return canonical query briefs for `requests`, ignoring stray/duplicate files."""
+    if requests is None or (
+        not requests.literature_queries and not requests.code_archaeology_queries
+    ):
+        return list_briefs(ctx)
+    expected = [
+        ctx.workspace_dir / brief_relpath("lit", q.id) for q in requests.literature_queries
+    ] + [
+        ctx.workspace_dir / brief_relpath("rea", q.id)
+        for q in requests.code_archaeology_queries
+    ]
+    selected = [p for p in expected if p.is_file()]
+    selected_set = set(selected)
+    ignored = [p.name for p in list_briefs(ctx) if p not in selected_set]
+    if ignored:
+        ctx.emit_progress(
+            f"Planning synthesis: ignoring non-canonical brief(s): {', '.join(ignored)}"
+        )
+    return selected
+
+
+def synthesize(
+    ctx: RunContext,
+    roles: RoleRunner,
+    goal: str,
+    prepare_files: list[Path],
+    *,
+    requests: ResearchRequests | None = None,
+) -> None:
     """Synthesis: Lead Architect -> METHODOLOGY_SPEC.md + DAG_PLAN.yaml, then provenance commit."""
     req_path = ctx.workspace_dir / "RESEARCH_REQUESTS.yaml"
-    discovered_briefs = list_briefs(ctx)
+    if requests is None and req_path.is_file():
+        requests = load_research_requests(req_path)
+    discovered_briefs = _select_synthesis_briefs(ctx, requests)
     relevant = dedupe_existing_paths(
         [
             ctx.workspace_dir / "ANALYSIS_INPUT.yaml",
@@ -45,6 +81,7 @@ def synthesize(ctx: RunContext, roles: RoleRunner, goal: str, prepare_files: lis
             f"Lead Architect synthesis step failed: {synth_res.error or synth_res.summary}"
         )
     ctx.check_budget()
+    load_dag_plan(ctx.workspace_dir / "DAG_PLAN.yaml")
 
     ctx.decision_logger.log(
         DecisionLogEntry(

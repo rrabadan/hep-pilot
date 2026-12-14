@@ -111,7 +111,9 @@ class PlanningRunner:
         prepare_files: list[Path] = []
         repo_states = {}
         if analysis_input is not None:
-            prepare_files, repo_states = prepare(ctx, analysis_input, catalog_names)
+            prepare_files, repo_states = prepare(
+                ctx, analysis_input, catalog_names, reuse_existing=reuse_research
+            )
         if catalog is not None:
             prepare_files.append(catalog)
         env_files = [
@@ -189,7 +191,7 @@ class PlanningRunner:
             return False
 
         # Stage 3: synthesis step (architect writes METHODOLOGY_SPEC.md + DAG_PLAN.yaml)
-        synthesize(ctx, roles, goal, prepare_files)
+        synthesize(ctx, roles, goal, prepare_files, requests=requests)
         return True
 
     def _archive_stale_artifacts(self) -> Path | None:

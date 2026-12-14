@@ -36,6 +36,19 @@ from orchestrator.state_machine.routing import (
 POST_REVIEW_HALT_VERDICTS = frozenset({"post_unblinding_change_requested", "amendment_requested"})
 
 
+def archive_review(review_path: Path) -> Path | None:
+    """Archive an existing REVIEW_<node>.md to `.attempt<N>.md` instead of deleting it."""
+    if not review_path.is_file():
+        return None
+    n = 1
+    while True:
+        dest = review_path.with_name(f"{review_path.stem}.attempt{n}{review_path.suffix}")
+        if not dest.exists():
+            review_path.rename(dest)
+            return dest
+        n += 1
+
+
 class Executor:
     """Applies routing `Action`s, calls composed handlers, and owns the routed node's status."""
 
@@ -114,7 +127,7 @@ class Executor:
         match action:
             case Halt(tag=tag, reason=reason, ticket_ids=ticket_ids, source=source):
                 if source == "implementer":
-                    review_path.unlink(missing_ok=True)
+                    archive_review(review_path)
                     src_res: AgentResult | None = impl_res
                     cites: Sequence[str] = impl_res.citations
                     lbl = "blinding violation" if tag == "blinding_violation" else "Tier-1 gate"
@@ -262,7 +275,7 @@ class Executor:
                     prev_snapshot=prev_snapshot,
                 )
             case Requeue():
-                review_path.unlink(missing_ok=True)
+                archive_review(review_path)
                 self.ctx.approved_gates.discard(node.id)
                 node.status = NodeStatus.PENDING
                 node.last_error = (
@@ -347,7 +360,7 @@ class Executor:
             )
             return
 
-        review_path.unlink(missing_ok=True)
+        archive_review(review_path)
         node.status = NodeStatus.PENDING
         node.last_error = (
             f"Spec amended (Amendment {res.next_n}) per {review_path.name}; "

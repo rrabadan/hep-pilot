@@ -24,8 +24,29 @@ from orchestrator.state_machine.ingest import ingest_references
 _CATALOG_DESC_CHARS = 600
 
 
+def _already_logged(ctx: RunContext, node_id: str, proposal: str) -> bool:
+    """True if `DECISION_LOG.jsonl` already has an entry with this `(node_id, proposal)`."""
+    path = ctx.decision_logger.path
+    if not path.is_file():
+        return False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if rec.get("node_id") == node_id and rec.get("proposal") == proposal:
+            return True
+    return False
+
+
 def prepare(
-    ctx: RunContext, analysis_input: AnalysisInput, catalog_names: set[str]
+    ctx: RunContext,
+    analysis_input: AnalysisInput,
+    catalog_names: set[str],
+    *,
+    reuse_existing: bool = False,
 ) -> tuple[list[Path], dict[str, RepoState]]:
     """Snapshot ANALYSIS_INPUT.yaml, record repo state, and resolve the manifest references.
 
@@ -52,25 +73,31 @@ def prepare(
     if not tagged_refs:
         return written, repo_states
 
+    refs_path = ctx.workspace_dir / "INDEXED_REFERENCES.yaml"
+    if reuse_existing and refs_path.is_file():
+        written.append(refs_path)
+        return written, repo_states
+
     ctx.emit_progress(f"Planning pre-flight: preparing {len(tagged_refs)} reference(s)...")
     server_name, idx_entries = ingest_references(ctx, tagged_refs, catalog_names)
 
-    refs_path = ctx.workspace_dir / "INDEXED_REFERENCES.yaml"
     save_indexed_references(
         IndexedReferences(server=server_name, references=idx_entries), refs_path
     )
     written.append(refs_path)
-    ctx.decision_logger.log(
-        DecisionLogEntry(
-            node_id="planning_ingest",
-            agent_role="orchestrator",
-            proposal=(
-                f"Prepared {len(idx_entries)} reference(s)"
-                + (f" via {server_name}" if server_name else " (pre-indexed)")
-            ),
-            citations=[e.doc_id for e in idx_entries],
-        )
+    proposal = (
+        f"Prepared {len(idx_entries)} reference(s)"
+        + (f" via {server_name}" if server_name else " (pre-indexed)")
     )
+    if not _already_logged(ctx, "planning_ingest", proposal):
+        ctx.decision_logger.log(
+            DecisionLogEntry(
+                node_id="planning_ingest",
+                agent_role="orchestrator",
+                proposal=proposal,
+                citations=[e.doc_id for e in idx_entries],
+            )
+        )
     ctx.emit_progress(
         f"Planning pre-flight: indexed {len(idx_entries)} reference(s)"
         + (f" via {server_name}" if server_name else " (pre-indexed)")
@@ -92,14 +119,15 @@ def record_repo_states(ctx: RunContext, analysis_input: AnalysisInput) -> dict[s
     for state in repo_states.values():
         summary = f"{Path(state.path).name}: {state.summary()}"
         ctx.emit_progress(f"Planning pre-flight: repo {summary}")
-        ctx.decision_logger.log(
-            DecisionLogEntry(
-                node_id="planning_repo_state",
-                agent_role="orchestrator",
-                proposal=summary,
-                citations=[state.commit] if state.commit else [],
+        if not _already_logged(ctx, "planning_repo_state", summary):
+            ctx.decision_logger.log(
+                DecisionLogEntry(
+                    node_id="planning_repo_state",
+                    agent_role="orchestrator",
+                    proposal=summary,
+                    citations=[state.commit] if state.commit else [],
+                )
             )
-        )
     return repo_states
 
 

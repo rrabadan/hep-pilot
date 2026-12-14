@@ -22,7 +22,7 @@ from orchestrator.schemas import (
 )
 from orchestrator.state_machine.amendment import count_spec_amendments
 from orchestrator.state_machine.context import RunContext, dedupe_existing_paths, truncate_inline
-from orchestrator.state_machine.executor import Executor
+from orchestrator.state_machine.executor import Executor, archive_review
 from orchestrator.state_machine.jobs import JobHandler
 from orchestrator.state_machine.regression import latest_phase_snapshot, snapshot_text_files
 from orchestrator.state_machine.roles import RoleRunner
@@ -407,7 +407,7 @@ class NodeRunner:
             relevant_files=reviewer_relevant,
             metadata=rev_meta,
         )
-        review_path.unlink(missing_ok=True)
+        archive_review(review_path)
         rev_res = self.roles.invoke("adversarial_reviewer", rev_ctx)
         self.ctx.check_budget()
 

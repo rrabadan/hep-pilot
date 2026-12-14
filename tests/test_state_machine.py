@@ -234,6 +234,8 @@ def test_tier2_rejected_verdict_triggers_retry_and_passes_feedback(tmp_path: Pat
     assert (ws / "phases" / "event_selection" / "REVIEW_event_selection.md") in impl_calls[1][
         "relevant_files"
     ]  # type: ignore[operator]
+    archived_rev = ws / "phases" / "event_selection" / "REVIEW_event_selection.attempt1.md"
+    assert archived_rev.is_file() and "REJECTED" in archived_rev.read_text(encoding="utf-8")
 
 
 def test_cross_phase_context_and_research_brief_handoffs(tmp_path: Path) -> None:
@@ -548,7 +550,10 @@ def test_p0_full_invalidation_preserves_scripts_resets_gate_and_rejects_noop(
     monkeypatch.setattr(reg_mod, "SNAPSHOT_MAX_FILE_BYTES", 100)
     ws = tmp_path / "ws"
     make_plan(ws, [
-        DagNode(id="a", name="A", description="a", deliverables=["a.json"], human_gate=True),
+        DagNode(
+            id="a", name="A", description="a", deliverables=["a.json"],
+            human_gate=True, gate_reason="Approve A",
+        ),
         DagNode(id="b", name="B", description="b", depends_on=["a"], deliverables=["b.json"]),
         DagNode(id="c", name="C", description="c", depends_on=["b"], deliverables=["c.json"]),
     ])
@@ -740,7 +745,8 @@ def test_p1a_blinding_redaction_access_and_resume(tmp_path: Path) -> None:
             DagNode(id="sel", name="Sel", description="S", deliverables=["sel.json"]),
             DagNode(
                 id="unblind", name="Unblind", description="U", depends_on=["sel"],
-                deliverables=["fit.json"], human_gate=True, requires_unblinded_data=True,
+                deliverables=["fit.json"], human_gate=True, gate_reason="Approve unblinding",
+                requires_unblinded_data=True,
             ),
             DagNode(
                 id="result", name="Result", description="R",
@@ -883,7 +889,9 @@ def test_p1a_unblinding_gate_freeze_retry_and_scoped_tickets(tmp_path: Path) -> 
         ),
         DagNode(
             id="unblind", name="Unblind Fit", description="Fit", depends_on=["sensitivity"],
-            deliverables=["result.json"], human_gate=True, requires_unblinded_data=True,
+            deliverables=["result.json"], human_gate=True,
+            gate_reason="Approve expected sensitivity before unblinding",
+            requires_unblinded_data=True,
         ),
     ], analysis_name="t")
     write_ticket(
@@ -930,6 +938,7 @@ def test_p1a_unblinding_gate_freeze_retry_and_scoped_tickets(tmp_path: Path) -> 
     assert plan is not None and plan.get_node("unblind").status == NodeStatus.HALTED_HUMAN_GATE
     halt_msg = next(ln for ln in progress if "halted at unblinding human_gate" in ln)
     for token in (
+        "Approve expected sensitivity before unblinding",
         "phases/sel/REVIEW_sel.md", "phases/sensitivity/REVIEW_sensitivity.md", "TKT-NOTE-001",
         "phases/sensitivity/expected_limit.json",
         "hep-pilot run --resume --approve-gate unblind --input <ANALYSIS_INPUT.yaml>",
@@ -955,7 +964,7 @@ def test_p1a_unblinding_gate_freeze_retry_and_scoped_tickets(tmp_path: Path) -> 
     ws_retry = tmp_path / "ws_retry_gate"
     make_plan(ws_retry, [DagNode(
         id="g", name="Gate", description="G", deliverables=["g.json"],
-        human_gate=True, retries=1, last_error="rejected once",
+        human_gate=True, gate_reason="Approve gate", retries=1, last_error="rejected once",
     )])
     write_review(ws_retry, "g", "REJECTED")
     calls = {"n": 0}
@@ -1112,7 +1121,7 @@ def test_p1a_amendment_validation_guards(tmp_path: Path) -> None:
             n_a,
             DagNode(
                 id="b", name="B", description="B", depends_on=["a"], deliverables=["b.json"],
-                human_gate=True,
+                human_gate=True, gate_reason="Approve B",
             ),
         ])),
     ]:
@@ -1144,7 +1153,8 @@ def test_p1a_post_unblinding_amendment_freeze_and_approve(tmp_path: Path) -> Non
         DagNode(id="sel", name="Sel", description="S", deliverables=["sel.json"]),
         DagNode(
             id="unblind", name="Unblind", description="U", depends_on=["sel"],
-            deliverables=["fit.json"], human_gate=True, requires_unblinded_data=True,
+            deliverables=["fit.json"], human_gate=True, gate_reason="Approve unblinding",
+            requires_unblinded_data=True,
         ),
     ], analysis_name="freeze_test", spec_text=initial_spec)
     sel_dir = ws / "phases" / "sel"
@@ -1395,9 +1405,24 @@ def test_gather_missing_outputs_blocks_and_skips_marker(tmp_path: Path) -> None:
         datasets=[DatasetInput(path="data.root", blinded=False)],
     )
     prompts: dict[str, tuple[str, dict[str, object]]] = {}
+    synth_briefs: list[str] = []
     write_expected = [False]
 
     def arch_h(role_prompt, ctx, skills, mcps):
+        if ctx.pass_name == "synthesize":
+            synth_briefs[:] = [
+                p.name for p in ctx.relevant_files if p.parent.name == "research_briefs"
+            ]
+            (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+            save_dag_plan(
+                DagPlan(
+                    analysis_name="t",
+                    goal=ctx.goal,
+                    nodes=[DagNode(id="sel", name="Sel", description="S", deliverables=["s.json"])],
+                ),
+                ws / "DAG_PLAN.yaml",
+            )
+            return AgentResult(success=True, summary="synth")
         (ws / "RESEARCH_REQUESTS.yaml").write_text(
             "goal: Measure g\nliterature_queries:\n"
             "  - {id: L1, topic: Sel, query: Q}\n"
@@ -1448,6 +1473,11 @@ def test_gather_missing_outputs_blocks_and_skips_marker(tmp_path: Path) -> None:
         is None
     )
     assert (ws / "research_briefs" / ".gather_complete").is_file()
+
+    # Duplicate/stray brief must not be passed to synthesis
+    (ws / "research_briefs" / "lit_planning_lit_L1.md").write_text("# Dup\n", encoding="utf-8")
+    assert eng.run(goal="Measure g", analysis_input=manifest, resume=True, planning_only=True)
+    assert synth_briefs == ["lit_L1.md"]
 
 
 def test_partial_freshness_and_approve_gate_resets_retries_and_commands(tmp_path: Path) -> None:

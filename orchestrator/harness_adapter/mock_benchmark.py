@@ -307,6 +307,7 @@ class _BenchmarkMockRunner:
                         "smoke_test.log",
                     ],
                     human_gate=True,
+                    gate_reason="Approve fit outputs before generating final diagnostic plots",
                 ),
             ],
         )

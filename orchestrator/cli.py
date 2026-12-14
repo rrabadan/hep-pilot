@@ -319,7 +319,12 @@ def run_cmd(
                 err=True,
             )
         elif halted_nodes:
-            ids = ", ".join(n.id for n in halted_nodes)
+            ids = ", ".join(
+                f"{n.id} ({n.gate_reason.strip()})"
+                if n.gate_reason and n.gate_reason.strip()
+                else n.id
+                for n in halted_nodes
+            )
             click.echo(
                 f"Run paused intentionally at human/unblinding gate ({ids}). "
                 f"Resume with: hep-pilot run --resume --approve-gate {halted_nodes[0].id}"

@@ -342,8 +342,13 @@ class OrchestratorEngine:
         input_flag = " --input <ANALYSIS_INPUT.yaml>" if self.ctx.blinding_active else ""
         approve_cmd = f"hep-pilot run --resume --approve-gate {node.id}{input_flag}"
         sens_str = ", ".join(sens_deliverables) if sens_deliverables else "none"
+        reason_part = (
+            f" | reason: {node.gate_reason.strip()}"
+            if node.gate_reason and node.gate_reason.strip()
+            else ""
+        )
         return (
-            f"[{node.id}] halted at {kind} | "
+            f"[{node.id}] halted at {kind}{reason_part} | "
             f"ancestors: {', '.join(anc_entries) if anc_entries else 'none'} | "
             f"open_tickets: {', '.join(open_tickets) if open_tickets else 'none'} | "
             f"expected_sensitivity: {sens_str} | "
