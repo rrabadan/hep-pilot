@@ -128,8 +128,7 @@ class RegressionHandler:
             if phase_dir.is_dir() and any(phase_dir.iterdir()):
                 skipped = _snapshot_phase(phase_dir, archive_dir / nid)
                 skipped_all.extend(f"{nid}/{rel}" for rel in skipped)
-                for stale in (phase_dir / f"REVIEW_{nid}.md", phase_dir / "smoke_test.log"):
-                    stale.unlink(missing_ok=True)
+                (phase_dir / f"REVIEW_{nid}.md").unlink(missing_ok=True)
                 cmds_log = phase_dir / "commands.jsonl"
                 if cmds_log.is_file():
                     with cmds_log.open("a", encoding="utf-8") as fh:

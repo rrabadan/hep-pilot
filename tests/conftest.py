@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from orchestrator.harness_adapter import AgentResult, MockHandler
@@ -109,6 +111,14 @@ def write_ticket(
     return ticket
 
 
+def log_passing_run(phase_dir: Path) -> None:
+    """Append a passing `hep-run` record to `phase_dir/commands.jsonl`."""
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    rec = {"timestamp": now, "kind": "run", "exit_code": 0}
+    with (phase_dir / "commands.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+
+
 def make_impl(ws: Path, deliverables: dict[str, str] | None = None, *, smoke: bool = True):
     def _impl(role_prompt, ctx, skills, mcps):
         pdir = ws / "phases" / ctx.node_id
@@ -116,7 +126,7 @@ def make_impl(ws: Path, deliverables: dict[str, str] | None = None, *, smoke: bo
         rel = (deliverables or {}).get(ctx.node_id, f"{ctx.node_id}.json")
         (pdir / rel).write_text("{}", encoding="utf-8")
         if smoke:
-            (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+            log_passing_run(pdir)
         return AgentResult(success=True, summary="ok", citations=["core §1"])
 
     return _impl

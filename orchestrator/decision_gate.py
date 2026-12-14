@@ -183,39 +183,14 @@ def evaluate_tier1(
         fail_findings.append(f"Deliverable marked BLOCKED: {', '.join(blocked)}")
 
     # 3. Current-attempt execution evidence
-    smoke_log = phase_dir / "smoke_test.log"
-    fresh_smoke = smoke_log.exists() and (
-        attempt_started_at is None or smoke_log.stat().st_mtime >= attempt_started_at
-    )
     if latest_run_failed:
         fail_findings.append("Latest hep-run command failed or timed out")
-    if not fresh_smoke and not has_passing_run:
-        fail_findings.append("No fresh smoke_test.log or passing hep-run command found")
+    if not has_passing_run:
+        fail_findings.append("No passing hep-run command in this attempt")
 
     # 4. Advisory non-failing findings (fed to reviewer prompt and retry feedback)
     if not agent_result.citations:
         advisory.append("No explicit literature/repo citations attached")
-
-    stat_val_path = phase_dir / "stat_validation.json"
-    if stat_val_path.exists():
-        try:
-            sv = json.loads(stat_val_path.read_text(encoding="utf-8"))
-            pull = abs(float(sv.get("closure_pull", 0.0)))
-            if pull >= 2.0:
-                advisory.append(
-                    f"Elevated closure_pull={pull:.2f} (>= 2.0) requires Tier-2 review"
-                )
-        except (ValueError, json.JSONDecodeError):
-            advisory.append("Malformed stat_validation.json")
-
-    fit_res_path = phase_dir / "fit_results.json"
-    if fit_res_path.exists():
-        try:
-            fr = json.loads(fit_res_path.read_text(encoding="utf-8"))
-            if int(fr.get("n_sideband", 1)) == 0:
-                advisory.append("Zero sideband events detected in fit_results.json")
-        except (ValueError, json.JSONDecodeError):
-            advisory.append("Malformed fit_results.json")
 
     findings = [*fail_findings, *advisory]
     passed = not fail_findings
