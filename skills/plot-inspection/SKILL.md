@@ -13,4 +13,4 @@ Use this skill during Tier-2 `Adversarial Reviewer` audits of diagnostic histogr
 3. **Binning & Empty Bins:** Mass/kinematic range matches `METHODOLOGY_SPEC.md` (no truncated sidebands); no unexplained empty interior bins or zero-variance artifacts.
 4. **Overflow / Underflow Handling:** Verify whether underflow/overflow entries are folded or explicitly annotated.
 5. **Ratio Panel & Control Region Agreement:** When Data and MC are overlaid, inspect `(Data / MC)` or `(Data - Fit) / sigma` ratio panel for slopes, edge biases, or mis-normalized scale factors.
-6. **Legend & Readability:** No overlapping text, truncated labels, or missing uncertainty bands.
+6. **Publication Style & Readability:** Plots follow publication-quality HEP styling (`mplhep` experiment style where applicable, readable fonts, clear uncertainty bands, crisp rendering) with no overlapping text or truncated labels.
