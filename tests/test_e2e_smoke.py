@@ -72,7 +72,9 @@ def test_e2e_autonomous_benchmark_with_regression_routing(tmp_path: Path) -> Non
     dec_entries = [
         json.loads(line) for line in (ws / "DECISION_LOG.jsonl").read_text().splitlines()
     ]
-    assert any("regressed->event_selection" in (e.get("tier2_verdict") or "") for e in dec_entries)
+    verdicts = {e.get("tier2_verdict") or "" for e in dec_entries}
+    assert any("regressed->event_selection" in v for v in verdicts)
+    assert {"node_started", "tier1_escalate_tier2", "tier2_started"} <= verdicts
 
     prov_entries = [json.loads(line) for line in (ws / "provenance.jsonl").read_text().splitlines()]
     assert len(prov_entries) >= 4
@@ -148,9 +150,19 @@ def test_planning_only_fresh_rerun_archives_and_resumes(tmp_path: Path) -> None:
     assert all(n.status == NodeStatus.PENDING for n in plan.nodes)
     assert not (ws / "phases").exists() or not any((ws / "phases").iterdir())
 
-    # Fresh run without --resume archives stale planning files before regenerating
+    # Re-running without --resume or --restart-planning must refuse to overwrite
     (ws / "RESEARCH_REQUESTS.yaml").write_text("STALE\n", encoding="utf-8")
-    res = runner.invoke(main, [*base, "--planning-only"])
+    res_refused = runner.invoke(main, [*base, "--planning-only"])
+    assert res_refused.exit_code != 0
+    assert "--resume" in res_refused.output and "--restart-planning" in res_refused.output
+    assert (ws / "RESEARCH_REQUESTS.yaml").read_text(encoding="utf-8") == "STALE\n"
+
+    # --resume and --restart-planning together are rejected
+    res_both = runner.invoke(main, [*base, "--resume", "--restart-planning"])
+    assert res_both.exit_code != 0 and "together" in res_both.output
+
+    # --restart-planning archives stale planning files before regenerating
+    res = runner.invoke(main, [*base, "--planning-only", "--restart-planning"])
     assert res.exit_code == 0, res.output
     assert "archived" in res.stderr
     archived = list((ws / ".invalidated").glob("*_planning_rerun/RESEARCH_REQUESTS.yaml"))
@@ -173,6 +185,34 @@ def test_stop_after_plan_and_gather_resume_and_validation(tmp_path: Path) -> Non
     assert json.loads(res.stdout)["stopped_after"] == "plan"
     assert (ws1 / "RESEARCH_REQUESTS.yaml").is_file()
     assert not (ws1 / "research_briefs").exists() and not (ws1 / "DAG_PLAN.yaml").exists()
+    assert len(list((ws1 / "logs").glob("*.log"))) == 1
+    assert subprocess.run(
+        ["git", "-C", str(ws1), "ls-files", "--error-unmatch", "RESEARCH_REQUESTS.yaml"],
+        capture_output=True,
+        check=False,
+    ).returncode == 0
+    assert (
+        subprocess.run(
+            ["git", "-C", str(ws1), "status", "--porcelain", "--", "RESEARCH_REQUESTS.yaml"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        == ""
+    )
+    assert subprocess.run(
+        ["git", "-C", str(ws1), "log", "-1", "--format=%s"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip() == "planning: write RESEARCH_REQUESTS.yaml"
+    res_val = runner.invoke(main, ["validate", "--workspace", str(ws1)])
+    assert res_val.exit_code == 0, res_val.output
+    assert "research_requests" in json.loads(res_val.stdout)
+
+    # Running without --resume must not overwrite the reviewed RESEARCH_REQUESTS.yaml
+    res_overwrite = runner.invoke(main, base1)
+    assert res_overwrite.exit_code != 0 and "--restart-planning" in res_overwrite.output
     assert len(list((ws1 / "logs").glob("*.log"))) == 1
 
     # Hand-edited invalid schema fails before spending on resume

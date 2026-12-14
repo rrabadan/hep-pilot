@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+import yaml
 
 from orchestrator.schemas import (
     AnalysisInput,
@@ -23,6 +24,7 @@ from orchestrator.schemas import (
     ReferenceSpec,
     RegressionTicket,
     ResearchRequests,
+    ResearchRequestsError,
     append_jsonl,
     append_regression_ticket,
     load_analysis_input,
@@ -302,6 +304,38 @@ def test_load_research_requests_repairs_unquoted_colon_in_free_text(tmp_path) ->
     )
     req = load_research_requests(f)
     assert req.missing_sources[0].hint == "PDG Review [expert-prior: verify]"
+
+    req_persisted = load_research_requests(f, persist_repair=True)
+    assert req_persisted.missing_sources[0].hint == "PDG Review [expert-prior: verify]"
+    assert yaml.safe_load(f.read_text(encoding="utf-8"))["missing_sources"][0]["hint"] == (
+        "PDG Review [expert-prior: verify]"
+    )
+
+
+def test_load_research_requests_rejects_missing_bad_or_duplicate_ids(tmp_path: Path) -> None:
+    with pytest.raises(ResearchRequestsError, match="not found"):
+        load_research_requests(tmp_path / "missing.yaml")
+
+    bad = tmp_path / "RESEARCH_REQUESTS.yaml"
+    for content, match in (
+        ("- just a list\n", "YAML mapping"),
+        ("goal: '   '\n", "non-empty"),
+        (
+            "goal: g\nliterature_queries:\n"
+            "  - {id: q1, topic: t1, query: x}\n"
+            "  - {id: q1, topic: t2, query: y}\n",
+            "Duplicate id",
+        ),
+        (
+            "goal: g\ncode_archaeology_queries:\n"
+            "  - {id: c1, feature: f1, query: x}\n"
+            "  - {id: c1, feature: f2, query: y}\n",
+            "Duplicate id",
+        ),
+    ):
+        bad.write_text(content, encoding="utf-8")
+        with pytest.raises(ResearchRequestsError, match=match):
+            load_research_requests(bad)
 
 
 def test_p1a_blinding_schema_validation(tmp_path: Path) -> None:

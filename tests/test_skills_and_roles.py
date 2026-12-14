@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +29,9 @@ def test_all_roles_and_skills_present_and_valid() -> None:
     for r in expected_roles:
         p = root / "roles" / r
         assert p.is_file() and p.stat().st_size > 50, f"Role prompt missing/empty: {p}"
+        assert not re.search(r"`workspace/[A-Za-z_.*<]", p.read_text(encoding="utf-8")), (
+            f"Role prompt should use paths relative to workspace cwd: {p}"
+        )
 
     expected_skills = [
         "data-profiling",
@@ -40,6 +44,9 @@ def test_all_roles_and_skills_present_and_valid() -> None:
         skill_md = root / "skills" / s / "SKILL.md"
         assert skill_md.is_file()
         text = skill_md.read_text(encoding="utf-8")
+        assert not re.search(r"`workspace/[A-Za-z_.*<]", text), (
+            f"Skill should use paths relative to workspace cwd: {skill_md}"
+        )
         assert text.startswith("---\n")
         fm = yaml.safe_load(text.split("---\n", 2)[1])
         assert fm["name"] == s

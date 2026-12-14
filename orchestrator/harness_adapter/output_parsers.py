@@ -3,10 +3,51 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
 from orchestrator.harness_adapter.base import AgentResult
+
+_RATE_LIMIT_RE = re.compile(
+    r"usage_limit_reached|out of usage credits|hit your .*?limit|usage limit|"
+    r"rate[ _-]?limit|quota exceeded|resource_exhausted|too many requests|\bhttp\s*429\b",
+    re.IGNORECASE,
+)
+
+
+class RateLimitedError(RuntimeError):
+    """Transient LLM provider usage or rate limit."""
+
+
+def _dict_is_rate_limited(payload: dict[str, Any]) -> bool:
+    if payload.get("api_error_status") == 429:
+        return True
+    if payload.get("api_error_type") in ("rate_limit_error", "overloaded_error"):
+        return True
+    if payload.get("api_error") in ("usage_limit_reached", "rate_limit_exceeded"):
+        return True
+    err = payload.get("error")
+    if isinstance(err, dict):
+        if err.get("code") == 429:
+            return True
+        if str(err.get("status", "")).upper() in ("RESOURCE_EXHAUSTED", "RATE_LIMIT_EXCEEDED"):
+            return True
+    return False
+
+
+def is_rate_limit_text(text: str | None) -> bool:
+    """Return True if an error/message string looks like a provider quota/rate limit."""
+    return bool(text and _RATE_LIMIT_RE.search(text))
+
+
+def is_rate_limit_result(res: AgentResult) -> bool:
+    """Return True when a failed `AgentResult` failed due to LLM provider rate/usage limits."""
+    if res.success:
+        return False
+    if res.metadata.get("rate_limited"):
+        return True
+    return any(is_rate_limit_text(field) for field in (res.error, res.summary, res.raw_stderr))
 
 
 def _coerce_subprocess_text(value: str | bytes | None) -> str:
@@ -48,6 +89,13 @@ def _parse_claude_json_output(
     cost = float(payload.get("total_cost_usd", 0.0) or 0.0) or cost_fn(in_tok, out_tok)
     text = str(payload.get("result") or payload.get("message") or "").strip()
     is_error = bool(payload.get("is_error", False))
+    meta: dict[str, Any] = {"usage_source": "parsed_json"}
+    if is_error and (_dict_is_rate_limited(payload) or is_rate_limit_text(text)):
+        meta["rate_limited"] = True
+        if payload.get("api_error_status") is not None:
+            meta["api_error_status"] = payload["api_error_status"]
+        if payload.get("api_error"):
+            meta["api_error"] = payload["api_error"]
     return AgentResult(
         success=not is_error,
         summary=text or "Completed",
@@ -57,7 +105,7 @@ def _parse_claude_json_output(
         duration_seconds=duration,
         raw_output=stdout,
         error=text if is_error else None,
-        metadata={"usage_source": "parsed_json"},
+        metadata=meta,
     )
 
 
@@ -192,6 +240,13 @@ def _parse_generic_cli_output(
             in_tok, out_tok = est_in, est_out
             cost = explicit_cost if explicit_cost is not None else cost_fn(in_tok, out_tok)
             usage_source = "estimated_chars"
+        meta_json: dict[str, Any] = {"usage_source": usage_source}
+        if is_error and (
+            _dict_is_rate_limited(payload)
+            or is_rate_limit_text(err_msg)
+            or is_rate_limit_text(text)
+        ):
+            meta_json["rate_limited"] = True
         return AgentResult(
             success=not is_error,
             summary=text or "Completed",
@@ -201,7 +256,7 @@ def _parse_generic_cli_output(
             duration_seconds=duration,
             raw_output=stdout,
             error=(err_msg or text) if is_error else None,
-            metadata={"usage_source": usage_source},
+            metadata=meta_json,
         )
 
     # output_format == "jsonl"
@@ -278,6 +333,13 @@ def _parse_generic_cli_output(
         final_cost = cost_fn(final_in, final_out)
 
     summary_text = latest_text or (last_error or stdout.strip())
+    meta_jsonl: dict[str, Any] = {"usage_source": usage_source}
+    if is_error and (
+        any(_dict_is_rate_limited(ev) for ev in events)
+        or is_rate_limit_text(last_error)
+        or is_rate_limit_text(summary_text)
+    ):
+        meta_jsonl["rate_limited"] = True
     return AgentResult(
         success=not is_error,
         summary=summary_text or "Completed",
@@ -287,5 +349,5 @@ def _parse_generic_cli_output(
         duration_seconds=duration,
         raw_output=stdout,
         error=(last_error or summary_text) if is_error else None,
-        metadata={"usage_source": usage_source},
+        metadata=meta_jsonl,
     )

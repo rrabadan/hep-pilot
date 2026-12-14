@@ -9,6 +9,7 @@ from pathlib import Path
 import click
 
 from orchestrator.environment import WorkspaceEnvironmentError
+from orchestrator.harness_adapter import RateLimitedError
 from orchestrator.schemas import (
     NodeStatus,
     ResearchRequestsError,
@@ -16,6 +17,7 @@ from orchestrator.schemas import (
     load_dag_plan,
     load_harnesses_config,
     load_mcp_servers_config,
+    load_research_requests,
     load_thresholds_config,
     parse_regression_tickets,
 )
@@ -146,6 +148,11 @@ def _check_agent_access(
 )
 @click.option("--resume", is_flag=True, help="Resume an existing DAG_PLAN.yaml in workspace.")
 @click.option(
+    "--restart-planning",
+    is_flag=True,
+    help="Archive existing Planning outputs and restart Planning from scratch.",
+)
+@click.option(
     "--approve-gate",
     "approve_gates",
     multiple=True,
@@ -195,6 +202,7 @@ def run_cmd(
     mcp_config: Path | None,
     adapter: str | None,
     resume: bool,
+    restart_planning: bool,
     approve_gates: tuple[str, ...],
     planning_only: bool,
     stop_after: str | None,
@@ -248,6 +256,7 @@ def run_cmd(
             goal=effective_goal,
             analysis_input=analysis_input,
             resume=resume,
+            restart_planning=restart_planning,
             approved_gates=set(approve_gates),
             planning_only=planning_only,
             allow_blocked=allow_blocked,
@@ -261,8 +270,16 @@ def run_cmd(
             click.echo(f"  - {blocker}", err=True)
         click.echo("Use --allow-blocked to continue anyway.", err=True)
         raise SystemExit(2) from exc
-    except ResearchRequestsError as exc:  # an invalid hand-edited RESEARCH_REQUESTS.yaml
+    except ResearchRequestsError as exc:  # RESEARCH_REQUESTS.yaml invalid (plan step or edits)
         raise click.ClickException(f"Invalid Planning input: {exc}") from exc
+    except RateLimitedError as exc:
+        ws_hint = f" --workspace {workspace}" if workspace != Path("workspace") else ""
+        click.echo(
+            f"Run paused on LLM usage/rate limit: {exc}\n"
+            f"Resume after quota resets with: hep-pilot run --resume{ws_hint}",
+            err=True,
+        )
+        raise SystemExit(75) from exc
     except WorkspaceEnvironmentError as exc:
         raise click.ClickException(f"Analysis environment: {exc}") from exc
     except ValueError as exc:
@@ -283,19 +300,32 @@ def run_cmd(
         return
 
     halted_nodes = [n for n in plan.nodes if n.status == NodeStatus.HALTED_HUMAN_GATE]
-    if halted_nodes and not quiet:
-        ids = ", ".join(n.id for n in halted_nodes)
+    inflight_nodes = [
+        n
+        for n in plan.nodes
+        if n.status in (NodeStatus.RUNNING, NodeStatus.TIER1_GATE, NodeStatus.TIER2_REVIEW)
+    ]
+    if (halted_nodes or inflight_nodes) and not quiet:
         needs_input = any(
             ds.blinded for ds in (analysis_input.datasets if analysis_input else [])
         )
         input_hint = " --input <ANALYSIS_INPUT.yaml>" if needs_input else ""
         ws_hint = f" --workspace {workspace}" if workspace != Path("workspace") else ""
-        click.echo(
-            f"Run paused intentionally at human/unblinding gate ({ids}). "
-            f"Resume with: hep-pilot run --resume --approve-gate {halted_nodes[0].id}"
-            f"{ws_hint}{input_hint}",
-            err=True,
-        )
+        if inflight_nodes:
+            ids = ", ".join(n.id for n in inflight_nodes)
+            click.echo(
+                f"Run paused mid-node ({ids}). "
+                f"Resume after quota resets with: hep-pilot run --resume{ws_hint}{input_hint}",
+                err=True,
+            )
+        elif halted_nodes:
+            ids = ", ".join(n.id for n in halted_nodes)
+            click.echo(
+                f"Run paused intentionally at human/unblinding gate ({ids}). "
+                f"Resume with: hep-pilot run --resume --approve-gate {halted_nodes[0].id}"
+                f"{ws_hint}{input_hint}",
+                err=True,
+            )
 
     summary = {
         "analysis_name": plan.analysis_name,
@@ -405,6 +435,16 @@ def validate_cmd(config_dir: Path, workspace: Path | None) -> None:
         "role_internal_subagents": role_internal_subagents,
         "guardrails": thresholds_cfg.guardrails.model_dump(),
     }
+    if workspace is not None and (workspace / "RESEARCH_REQUESTS.yaml").exists():
+        try:
+            requests = load_research_requests(workspace / "RESEARCH_REQUESTS.yaml")
+        except ResearchRequestsError as exc:
+            raise click.ClickException(f"Invalid RESEARCH_REQUESTS.yaml: {exc}") from exc
+        result["research_requests"] = {
+            "literature_queries": len(requests.literature_queries),
+            "code_archaeology_queries": len(requests.code_archaeology_queries),
+            "data_paths": len(requests.data_profile_request.data_paths),
+        }
     if workspace is not None and (workspace / "DAG_PLAN.yaml").exists():
         plan = load_dag_plan(workspace / "DAG_PLAN.yaml")
         result["dag_nodes"] = [n.id for n in plan.nodes]

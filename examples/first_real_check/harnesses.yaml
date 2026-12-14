@@ -62,6 +62,7 @@ roles:
 
   adversarial_reviewer:
     # Different model family (Gemini 4 Neon via agy) from implementer (Claude Sonnet 5.5)
+    # If switching to adapter: claude_code, include allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(hep-run:*)"]
     adapter: generic_cli
     model: gemini-4-neon-high
     command: agy

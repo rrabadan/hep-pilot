@@ -88,7 +88,10 @@ def build_agent_prompt(
     parts: list[str] = [
         f"# Role: {ctx.role_name}",
         f"# Node: {ctx.node_id}" + (f" ({ctx.pass_name})" if ctx.pass_name else ""),
-        f"# Workspace: {ctx.workspace_dir}",
+        f"# Workspace (your current working directory): {ctx.workspace_dir}\n"
+        "All workspace paths (e.g. RESEARCH_REQUESTS.yaml, research_briefs/..., "
+        "DATA_PROFILE.md, phases/...) are relative to this directory; "
+        "do not add a leading 'workspace/' prefix.",
         f"## Analysis Goal\n{ctx.goal}",
     ]
     if ctx.task_prompt:

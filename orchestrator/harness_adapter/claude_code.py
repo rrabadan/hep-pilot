@@ -200,7 +200,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 raw_output=stdout_text,
                 raw_stderr=stderr_text,
                 error=reason or f"Exit code {proc.returncode}",
-                metadata={"returncode": proc.returncode},
+                metadata={**(parsed.metadata if from_json else {}), "returncode": proc.returncode},
             )
 
         res = _parse_claude_json_output(stdout_text, duration, self.estimate_cost)

@@ -12,6 +12,7 @@ from orchestrator.harness_adapter import (
 )
 from orchestrator.repo_state import RepoState
 from orchestrator.schemas import (
+    AnalysisInput,
     DecisionLogEntry,
     ResearchRequests,
     load_research_requests,
@@ -26,6 +27,53 @@ GATHER_MARKER = "research_briefs/.gather_complete"
 def gather_complete(ctx: RunContext) -> bool:
     """True if a previous run finished the sub-agent gather step (marker file)."""
     return (ctx.workspace_dir / GATHER_MARKER).exists()
+
+
+def brief_relpath(kind: str, query_id: str) -> str:
+    """Canonical workspace-relative brief path for a literature (`lit`) or code (`rea`) query."""
+    return f"research_briefs/{kind}_{query_id}.md"
+
+
+def profiler_data_paths(ctx: RunContext, requests: ResearchRequests) -> list[str]:
+    """Visible dataset paths and declared blinded views to pass to `sub_data_profiler`."""
+    paths = [p for p in requests.data_profile_request.data_paths if not ctx.is_blinded_path(p)]
+    for view in ctx.blinded_views:
+        view_str = str(view)
+        if view_str not in paths:
+            paths.append(view_str)
+    return paths
+
+
+def expected_gather_outputs(
+    ctx: RunContext, requests: ResearchRequests, *, has_datasets: bool
+) -> list[Path]:
+    """Expected workspace output paths produced during the Planning gather step."""
+    ws = ctx.workspace_dir
+    expected = [ws / brief_relpath("lit", lq.id) for lq in requests.literature_queries]
+    expected.extend(ws / brief_relpath("rea", cq.id) for cq in requests.code_archaeology_queries)
+    if has_datasets or profiler_data_paths(ctx, requests):
+        expected.append(ws / "DATA_PROFILE.md")
+    return expected
+
+
+def dataset_blinding_rules(analysis_input: AnalysisInput | None) -> list[str]:
+    """Collect authoritative blinding rules declared in ANALYSIS_INPUT.yaml."""
+    if analysis_input is None:
+        return []
+    rules: list[str] = []
+    for ds in analysis_input.datasets:
+        target = (ds.blinded_view or "<blinded>") if ds.blinded else ds.path
+        explicit = ds.blinding_rules.strip()
+        if explicit:
+            rules.append(f"- `{target}`: {explicit}")
+        elif ds.blinded:
+            view_note = (
+                f" inspect only `blinded_view` (`{ds.blinded_view}`)."
+                if ds.blinded_view
+                else " do not inspect any blinded files."
+            )
+            rules.append(f"- `{target}`: dataset is strictly `blinded: true`;{view_note}")
+    return rules
 
 
 def list_briefs(ctx: RunContext) -> list[Path]:
@@ -121,7 +169,13 @@ def plan_research(
     ctx.check_budget()
 
     req_path = ctx.workspace_dir / "RESEARCH_REQUESTS.yaml"
-    requests = load_research_requests(req_path)
+    requests = load_research_requests(req_path, persist_repair=True)
+    ctx.emit_progress(
+        f"Planning: validated RESEARCH_REQUESTS.yaml "
+        f"({len(requests.literature_queries)} lit, "
+        f"{len(requests.code_archaeology_queries)} code, "
+        f"{len(requests.data_profile_request.data_paths)} data path(s))"
+    )
     if requests.missing_sources:
         ctx.emit_progress(
             f"Planning: architect reports {len(requests.missing_sources)} missing source(s) "
@@ -149,6 +203,7 @@ def gather_evidence(
     requests: ResearchRequests,
     repo_states: dict[str, RepoState],
     *,
+    analysis_input: AnalysisInput | None = None,
     reuse_finished: bool = False,
 ) -> list[Path]:
     """Parallel gather step: Literature Scouts, Code-Archaeologists, Data Profiler.
@@ -170,19 +225,23 @@ def gather_evidence(
 
     tasks: list[tuple[str, WorkspaceContext]] = []
     for lq in requests.literature_queries:
+        rel_out = brief_relpath("lit", lq.id)
         tasks.append(
             (
                 "sub_literature_scout",
                 task(
                     "sub_literature_scout",
                     f"planning_lit_{lq.id}",
-                    f"{lq.topic}: {lq.query} (pinned_refs={lq.pinned_refs})",
+                    f"{lq.topic}: {lq.query} (pinned_refs={lq.pinned_refs}). "
+                    f"Write your brief to `{rel_out}`.",
                     query_id=lq.id,
                     pinned_refs=lq.pinned_refs,
+                    output_path=rel_out,
                 ),
             )
         )
     for cq in requests.code_archaeology_queries:
+        rel_out = brief_relpath("rea", cq.id)
         repo_suffix = f", repo={cq.repo_url}@{cq.ref or 'main'}" if cq.repo_url else ""
         repo_state = repo_state_for(ctx, repo_states, cq.repo_url)
         if repo_state is not None:
@@ -193,31 +252,46 @@ def gather_evidence(
                 task(
                     "sub_code_archaeologist",
                     f"planning_rea_{cq.id}",
-                    f"{cq.feature}: {cq.query} (hints={cq.target_hints}{repo_suffix})",
+                    f"{cq.feature}: {cq.query} (hints={cq.target_hints}{repo_suffix}). "
+                    f"Write your brief to `{rel_out}`.",
                     query_id=cq.id,
                     target_hints=cq.target_hints,
                     repo_url=cq.repo_url,
                     provider=cq.provider,
                     ref=cq.ref,
                     focus=cq.focus,
+                    output_path=rel_out,
                 ),
             )
         )
     profile = requests.data_profile_request
-    profiler_paths = [p for p in profile.data_paths if not ctx.is_blinded_path(p)]
-    for view in ctx.blinded_views:
-        view_str = str(view)
-        if view_str not in profiler_paths:
-            profiler_paths.append(view_str)
+    profiler_paths = profiler_data_paths(ctx, requests)
     if profiler_paths:
+        rules = dataset_blinding_rules(analysis_input)
+        profiler_prompt = (
+            f"Inspect paths={profiler_paths}, trees={profile.expected_trees}. "
+            "Write your profile to `DATA_PROFILE.md`."
+        )
+        if rules:
+            profiler_prompt += (
+                "\nMandatory blinding rules from ANALYSIS_INPUT.yaml "
+                "(authoritative — never loosen):\n" + "\n".join(rules)
+            )
+        if profile.notes.strip():
+            profiler_prompt += (
+                "\nArchitect notes (may only tighten, never loosen, the blinding rules above): "
+                f"{profile.notes.strip()}"
+            )
         tasks.append(
             (
                 "sub_data_profiler",
                 task(
                     "sub_data_profiler",
                     "planning_data_profile",
-                    f"Inspect paths={profiler_paths}, trees={profile.expected_trees}.",
+                    profiler_prompt,
                     data_paths=profiler_paths,
+                    blinding_rules=rules,
+                    output_path="DATA_PROFILE.md",
                 ),
             )
         )
@@ -234,7 +308,12 @@ def gather_evidence(
         rerun: list[tuple[str, WorkspaceContext]] = []
         for role, tctx in tasks:
             blocked = _blocked_outputs(ctx, tctx)
-            output_present = has_profile if role == "sub_data_profiler" else has_briefs
+            out_rel = tctx.metadata.get("output_path")
+            if out_rel:
+                out_file = ctx.workspace_dir / str(out_rel)
+                output_present = out_file.is_file() and out_file.stat().st_size > 0
+            else:
+                output_present = has_profile if role == "sub_data_profiler" else has_briefs
             if tctx.node_id in finished and not blocked and output_present:
                 continue
             for path in blocked:  # a fresh turn may name its brief differently

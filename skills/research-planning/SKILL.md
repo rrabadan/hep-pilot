@@ -45,7 +45,9 @@ The analysis may have no precedent. Treat it as new when `novel_channel: true` i
 
 ## 5. Data and repositories
 - No datasets declared: leave `data_paths` empty and say so in `notes`. Do not ask the profiler to search the filesystem for data.
+- Always list explicit file paths or globs in `data_paths` matching the exact subset to profile (e.g. `<dir>/*magdown_2018*.root`), not bare parent directories with a year/polarity/sample filter left only in `notes`.
+- Authoritative blinding rules declared in `ANALYSIS_INPUT.yaml` (`blinding_rules` / `blinded`) are injected directly into the profiler's assignment by the orchestrator; `data_profile_request.notes` may only tighten them, never loosen them.
 - Archaeology queries name the file or feature to read (`target_hints`) and the `focus` area; do not ask for the whole repository.
 
 ## 6. YAML
-Always double-quote free-text values. Unquoted text containing `: ` (for example `[expert-prior: verify]`) makes the file invalid.
+Always double-quote free-text values. Unquoted text containing `: ` (for example `[expert-prior: verify]`) makes the file invalid. The orchestrator parses and schema-validates `RESEARCH_REQUESTS.yaml` immediately after the plan step, so do not run shell commands to check it.

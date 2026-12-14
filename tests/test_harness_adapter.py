@@ -15,6 +15,7 @@ from orchestrator.harness_adapter import (
     WorkspaceContext,
     build_agent_prompt,
     create_adapter,
+    is_rate_limit_result,
 )
 from orchestrator.schemas import McpServerConfig, RoleHarnessConfig, load_harnesses_config
 from tests.conftest import REPO_ROOT
@@ -141,8 +142,11 @@ def test_adapter_output_parsing(
         assert abs(res.cost_usd - exp_cost) < 1e-12
     if case == "claude_limit_error":
         assert "hit your limit" in (res.error or "")
+        assert res.metadata.get("rate_limited") is True
+        assert is_rate_limit_result(res) is True
     elif case == "generic_json_error":
         assert res.error == "Tool failed"
+        assert is_rate_limit_result(res) is False
     elif case == "generic_jsonl_rollup":
         assert res.summary == "Final review complete"
 

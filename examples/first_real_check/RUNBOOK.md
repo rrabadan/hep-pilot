@@ -45,7 +45,7 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8765/mcp   # any HTTP 
 
 ## 6-pre. Review the architect's plan before any sub-agent runs
 
-Add `--stop-after plan` to the Planning command. It writes `RESEARCH_REQUESTS.yaml` and `LIBRARY_CATALOG.md`, commits `init`, and exits. Review/edit the queries, `pinned_refs`, `missing_sources`, and `data_profile_request`. Re-run with `--resume`: the plan step is skipped, your edits are validated, and the sub-agent gather step runs from them. Use `--stop-after gather` the same way to review `research_briefs/` and `DATA_PROFILE.md` before synthesis.
+Add `--stop-after plan` to the Planning command. It writes `LIBRARY_CATALOG.md` (with `init` committed) and `RESEARCH_REQUESTS.yaml`, parses and schema-validates `RESEARCH_REQUESTS.yaml`, commits it, and exits. Review/edit the queries, `pinned_refs`, `missing_sources`, and `data_profile_request`. Re-run with `--resume`: the plan step is skipped, your edits are validated, and the sub-agent gather step runs from them. Re-running without `--resume` refuses to overwrite existing Planning artifacts unless `--restart-planning` is passed. Use `--stop-after gather` the same way to review `research_briefs/` and `DATA_PROFILE.md` before synthesis.
 
 ## 6a. Planning only (research + spec + DAG plan, no implementers) — do this first
 ```bash

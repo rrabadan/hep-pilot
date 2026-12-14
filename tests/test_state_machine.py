@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from orchestrator.cli import main as cli_main
@@ -27,6 +28,7 @@ from orchestrator.schemas import (
     NodeStatus,
     ReferenceDocument,
     ReferenceSpec,
+    ResearchRequestsError,
     RoleHarnessConfig,
     ThresholdsConfig,
     Tier1Config,
@@ -36,7 +38,12 @@ from orchestrator.schemas import (
     parse_regression_tickets,
     save_dag_plan,
 )
-from orchestrator.state_machine import ROLE_CAPABILITIES, GitProvenanceManager, OrchestratorEngine
+from orchestrator.state_machine import (
+    ROLE_CAPABILITIES,
+    GitProvenanceManager,
+    OrchestratorEngine,
+    PlanningBlockedError,
+)
 from orchestrator.state_machine import regression as reg_mod
 from orchestrator.state_machine.amendment import count_spec_amendments, validate_spec_amendment
 from orchestrator.state_machine.context import RunContext
@@ -1207,7 +1214,15 @@ def test_early_git_init_and_idempotent_init_commit(tmp_path: Path) -> None:
     log_subjects = subprocess.run(
         ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
     ).stdout.splitlines()
-    assert log_subjects == ["init: workspace manifest and environment"]
+    assert log_subjects == [
+        "planning: write RESEARCH_REQUESTS.yaml",
+        "init: workspace manifest and environment",
+    ]
+    assert subprocess.run(
+        ["git", "-C", str(ws), "ls-files", "--error-unmatch", "RESEARCH_REQUESTS.yaml"],
+        capture_output=True,
+        check=False,
+    ).returncode == 0
     git_patch = subprocess.run(
         ["git", "-C", str(ws), "log", "-p"], capture_output=True, text=True, check=True,
     ).stdout
@@ -1217,8 +1232,8 @@ def test_early_git_init_and_idempotent_init_commit(tmp_path: Path) -> None:
         json.loads(ln)
         for ln in (ws / "provenance.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert len(prov) == 1
-    assert prov[0]["node_id"] == "init" and prov[0]["status"] == "initialized"
+    assert [p["node_id"] for p in prov] == ["init", "planning_plan"]
+    assert [p["status"] for p in prov] == ["initialized", "planned"]
     assert prov[0]["orchestrator_version"] and prov[0]["harness_versions"] == {}
 
     plan = eng.run(goal="Measure g", analysis_input=manifest, resume=True, planning_only=True)
@@ -1227,7 +1242,8 @@ def test_early_git_init_and_idempotent_init_commit(tmp_path: Path) -> None:
         ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
     ).stdout.splitlines()
     assert log_after.count("init: workspace manifest and environment") == 1
-    assert any(s.startswith("planning:") for s in log_after)
+    assert log_after.count("planning: write RESEARCH_REQUESTS.yaml") == 1
+    assert any(s.startswith("planning: synthesize") for s in log_after)
     assert any(
         "harness_version: mock" in p.read_text(encoding="utf-8")
         for p in (ws / "logs").glob("*.log")
@@ -1325,3 +1341,192 @@ def test_orchestrator_and_harness_versions_provenance(
         summary="ok",
     )
     assert "harness_version: claude 2.3.4 (test)" in log_p.read_text(encoding="utf-8")
+
+
+def test_plan_step_fails_on_invalid_or_missing_research_requests(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    payload: list[str | None] = [None]
+
+    def arch_h(role_prompt, ctx, skills, mcps):
+        req_path = ws / "RESEARCH_REQUESTS.yaml"
+        if payload[0] is None:
+            if req_path.exists():
+                req_path.unlink()
+        else:
+            req_path.write_text(payload[0], encoding="utf-8")
+        return AgentResult(success=True, summary="plan")
+
+    eng = make_engine(ws, handlers={"lead_architect": arch_h})
+
+    # 1. Missing RESEARCH_REQUESTS.yaml fails with ResearchRequestsError (not FileNotFoundError)
+    with pytest.raises(ResearchRequestsError, match="not found"):
+        eng.run(goal="g", stop_after="plan")
+
+    # 2. Invalid schema (duplicate query ids) fails right after plan step without committing
+    payload[0] = (
+        "goal: g\nliterature_queries:\n"
+        "  - {id: dup, topic: t1, query: a}\n"
+        "  - {id: dup, topic: t2, query: b}\n"
+    )
+    with pytest.raises(ResearchRequestsError, match="Duplicate id"):
+        eng.run(goal="g", stop_after="plan")
+    assert subprocess.run(
+        ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
+    ).stdout.splitlines() == ["init: workspace manifest and environment"]
+
+    # 3. Repairable unquoted `: ` is persisted cleanly on disk and committed
+    payload[0] = (
+        "goal: g\nmissing_sources:\n  - description: PDG values\n"
+        "    hint: PDG Review [expert-prior: verify]\n"
+    )
+    assert eng.run(goal="g", restart_planning=True, stop_after="plan") is None
+    raw_parsed = yaml.safe_load((ws / "RESEARCH_REQUESTS.yaml").read_text(encoding="utf-8"))
+    assert raw_parsed["missing_sources"][0]["hint"] == "PDG Review [expert-prior: verify]"
+    assert subprocess.run(
+        ["git", "-C", str(ws), "log", "--format=%s"], capture_output=True, text=True, check=True,
+    ).stdout.splitlines()[0] == "planning: write RESEARCH_REQUESTS.yaml"
+
+
+def test_gather_missing_outputs_blocks_and_skips_marker(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    manifest = AnalysisInput(
+        analysis_name="t",
+        goal="Measure g",
+        datasets=[DatasetInput(path="data.root", blinded=False)],
+    )
+    prompts: dict[str, tuple[str, dict[str, object]]] = {}
+    write_expected = [False]
+
+    def arch_h(role_prompt, ctx, skills, mcps):
+        (ws / "RESEARCH_REQUESTS.yaml").write_text(
+            "goal: Measure g\nliterature_queries:\n"
+            "  - {id: L1, topic: Sel, query: Q}\n"
+            "code_archaeology_queries: []\n"
+            "data_profile_request:\n  data_paths: [data.root]\n",
+            encoding="utf-8",
+        )
+        return AgentResult(success=True, summary="plan")
+
+    def scout_h(role_prompt, ctx, skills, mcps):
+        prompts["scout"] = (ctx.task_prompt, dict(ctx.metadata))
+        if write_expected[0]:
+            out = ws / "research_briefs" / "lit_L1.md"
+        else:
+            out = ws / "workspace" / "research_briefs" / "lit_L1.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("# Brief\n", encoding="utf-8")
+        return AgentResult(success=True, summary="lit")
+
+    def dp_h(role_prompt, ctx, skills, mcps):
+        prompts["profiler"] = (ctx.task_prompt, dict(ctx.metadata))
+        if write_expected[0]:
+            (ws / "DATA_PROFILE.md").write_text("# Profile\n", encoding="utf-8")
+        return AgentResult(success=True, summary="Should I proceed?")
+
+    eng = make_engine(
+        ws,
+        handlers={
+            "lead_architect": arch_h,
+            "sub_literature_scout": scout_h,
+            "sub_data_profiler": dp_h,
+        },
+    )
+    with pytest.raises(PlanningBlockedError) as exc_info:
+        eng.run(goal="Measure g", analysis_input=manifest, stop_after="gather")
+    joined = "\n".join(exc_info.value.blockers)
+    assert "research_briefs/lit_L1.md" in joined and "DATA_PROFILE.md" in joined
+    assert not (ws / "research_briefs" / ".gather_complete").exists()
+    assert prompts["scout"][1]["output_path"] == "research_briefs/lit_L1.md"
+    assert "research_briefs/lit_L1.md" in prompts["scout"][0]
+    assert prompts["profiler"][1]["output_path"] == "DATA_PROFILE.md"
+    assert "DATA_PROFILE.md" in prompts["profiler"][0]
+
+    # Resume once the sub-agents write the expected workspace-relative files.
+    write_expected[0] = True
+    assert (
+        eng.run(goal="Measure g", analysis_input=manifest, resume=True, stop_after="gather")
+        is None
+    )
+    assert (ws / "research_briefs" / ".gather_complete").is_file()
+
+
+def test_partial_freshness_and_approve_gate_resets_retries_and_commands(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    make_plan(
+        ws, [DagNode(id="mva", name="MVA", description="m", deliverables=["mva.json", "models"])]
+    )
+    phase = ws / "phases" / "mva"
+    (phase / "models").mkdir(parents=True)
+    (phase / "models" / "f0.cbm").write_text("m0", encoding="utf-8")
+    old = time.time() - 30.0
+    os.utime(phase / "models" / "f0.cbm", (old, old))
+    os.utime(phase / "models", (old, old))
+    plan = load_dag_plan(ws / "DAG_PLAN.yaml")
+    plan.get_node("mva").retries = 2
+    save_dag_plan(plan, ws / "DAG_PLAN.yaml")
+    (phase / "commands.jsonl").write_text(
+        json.dumps({"timestamp": "2026-12-13T00:00:00+00:00", "kind": "run", "exit_code": 1})
+        + "\n", encoding="utf-8",
+    )
+    attempt, base_impl = [0], make_impl(ws, {"mva": "mva.json"})
+
+    def impl_h(*args):
+        attempt[0] += 1
+        if attempt[0] == 1:
+            return AgentResult(success=False, summary="boom", error="boom")
+        return base_impl(*args)
+
+    eng = make_engine(ws, mode="gated", handlers={
+        "implementer": impl_h,
+        "adversarial_reviewer": lambda *a: write_review(ws, "mva", "APPROVED")
+        and AgentResult(success=True, summary="approved"),
+    })
+    halted = eng.run(goal="g", resume=True)
+    assert halted is not None and halted.get_node("mva").status == NodeStatus.HALTED_HUMAN_GATE
+    assert halted.get_node("mva").retries == 2
+    resumed = eng.run(goal="g", resume=True, approved_gates={"mva"})
+    assert resumed is not None and resumed.is_complete() and resumed.get_node("mva").retries == 0
+    assert any(
+        json.loads(ln).get("kind") == "attempt_reset"
+        for ln in (phase / "commands.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+
+
+@pytest.mark.parametrize(
+    ("fail_role", "expected_status", "expected_impl_calls"),
+    [("adversarial_reviewer", NodeStatus.TIER2_REVIEW, 1), ("implementer", NodeStatus.RUNNING, 2)],
+)
+def test_rate_limit_leaves_inflight_status_and_resumes(
+    tmp_path: Path, fail_role: str, expected_status: NodeStatus, expected_impl_calls: int
+) -> None:
+    ws = tmp_path / "ws"
+    make_plan(ws, [DagNode(id="n", name="N", description="n", deliverables=["n.json"])])
+    calls = {"implementer": 0, "adversarial_reviewer": 0}
+    base_impl = make_impl(ws, {"n": "n.json"})
+
+    def make_role(role: str):
+        def _handler(*args):
+            calls[role] += 1
+            if calls[role] == 1 and role == fail_role:
+                return AgentResult(
+                    success=False, summary="limit", error="You've hit your 5-hour limit",
+                    metadata={"rate_limited": True},
+                )
+            if role == "implementer":
+                return base_impl(*args)
+            write_review(ws, "n", "APPROVED")
+            return AgentResult(success=True, summary="approved")
+        return _handler
+
+    eng = make_engine(ws, mode="autonomous", handlers={
+        "implementer": make_role("implementer"),
+        "adversarial_reviewer": make_role("adversarial_reviewer"),
+    })
+    paused = eng.run(goal="g", resume=True)
+    assert paused is not None and paused.get_node("n").status == expected_status
+    assert paused.get_node("n").retries == 0
+    assert load_dag_plan(ws / "DAG_PLAN.yaml").get_node("n").status == expected_status
+
+    resumed = eng.run(goal="g", resume=True)
+    assert resumed is not None and resumed.is_complete()
+    assert calls["implementer"] == expected_impl_calls

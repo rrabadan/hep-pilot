@@ -7,10 +7,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from orchestrator.blocked import brief_is_blocked
-from orchestrator.schemas import AnalysisInput, load_research_requests
+from orchestrator.schemas import AnalysisInput, ResearchRequests, load_research_requests
 from orchestrator.state_machine.context import RunContext
 from orchestrator.state_machine.prepare import prepare, write_library_catalog
 from orchestrator.state_machine.research import (
+    expected_gather_outputs,
     gather_complete,
     gather_evidence,
     list_briefs,
@@ -46,6 +47,30 @@ class PlanningRunner:
         self.ctx = ctx
         self.roles = roles
 
+    def existing_artifacts(self) -> list[Path]:
+        """Return existing Planning outputs in the workspace."""
+        ws = self.ctx.workspace_dir
+        return [ws / name for name in STALE_ARTIFACTS if (ws / name).exists()]
+
+    def guard_can_start(self, *, reuse_research: bool, restart_planning: bool) -> None:
+        """Fail fast before touching workspace artifacts or running agents."""
+        if reuse_research and restart_planning:
+            raise ValueError("Cannot use --resume and --restart-planning together.")
+        if not reuse_research and not restart_planning:
+            existing = self.existing_artifacts()
+            if existing:
+                names = ", ".join(p.name for p in existing)
+                raise ValueError(
+                    f"Workspace {self.ctx.workspace_dir} already has Planning artifact(s) "
+                    f"({names}). Pass --resume to continue from them, or --restart-planning to "
+                    "archive them and start Planning over."
+                )
+
+    def _register_request_data_targets(self, requests: ResearchRequests) -> None:
+        for p in requests.data_profile_request.data_paths:
+            if not self.ctx.is_blinded_path(p):
+                self.ctx.register_data_target(p)
+
     def run(
         self,
         goal: str,
@@ -53,10 +78,13 @@ class PlanningRunner:
         analysis_input: AnalysisInput | None = None,
         allow_blocked: bool = False,
         reuse_research: bool = False,
+        restart_planning: bool = False,
         stop_after: str | None = None,
     ) -> bool:
         """Run Planning. Returns False if it stopped early at `stop_after` (plan | gather)."""
         ctx, roles = self.ctx, self.roles
+        self.guard_can_start(reuse_research=reuse_research, restart_planning=restart_planning)
+
         has_datasets = bool(analysis_input is not None and analysis_input.datasets)
         has_visible_datasets = bool(
             analysis_input is not None
@@ -103,15 +131,26 @@ class PlanningRunner:
         # Stage 1: plan step (architect plans the research)
         if resuming:
             requests = load_research_requests(req_path)  # validates hand edits before any spend
+            self._register_request_data_targets(requests)
             ctx.emit_progress(
-                "Planning: reusing existing RESEARCH_REQUESTS.yaml (skipping plan step)"
+                "Planning: reusing existing RESEARCH_REQUESTS.yaml (skipping plan step; "
+                f"{len(requests.literature_queries)} lit, "
+                f"{len(requests.code_archaeology_queries)} code, "
+                f"{len(requests.data_profile_request.data_paths)} data path(s))"
             )
         else:
             self._archive_stale_artifacts()
             requests = plan_research(ctx, roles, goal, prepare_files)
-        for p in requests.data_profile_request.data_paths:
-            if not ctx.is_blinded_path(p):
-                ctx.register_data_target(p)
+            self._register_request_data_targets(requests)
+            ctx.provenance.commit_phase(
+                node_id="planning_plan",
+                message="planning: write RESEARCH_REQUESTS.yaml",
+                artifact_paths=[*prepare_files, req_path],
+                data_paths=ctx.provenance_data_paths(include_blinded=False),
+                command=ctx.command_str,
+                status="planned",
+            )
+            ctx.emit_progress("Planning: committed RESEARCH_REQUESTS.yaml")
         if stop_after == "plan":
             ctx.emit_progress(
                 "Planning: stopped after plan step. Review/edit RESEARCH_REQUESTS.yaml, then "
@@ -120,16 +159,28 @@ class PlanningRunner:
             return False
 
         # Stage 2: gather step (scouts, archaeologists, profiler)
-        if resuming and gather_complete(ctx):
+        expected_ready = not self._blockers(requests, has_datasets=has_visible_datasets)
+        if resuming and gather_complete(ctx) and expected_ready:
             ctx.emit_progress("Planning: reusing research_briefs/ (skipping the gather step)")
         else:
             if resuming:
                 ctx.emit_progress("Planning: running the sub-agent gather step")
-            gather_evidence(ctx, roles, goal, requests, repo_states, reuse_finished=resuming)
-            # A BLOCKED output must be gathered again once its inputs are fixed.
-            if not self._blockers(has_visible_datasets):
+            gather_evidence(
+                ctx,
+                roles,
+                goal,
+                requests,
+                repo_states,
+                analysis_input=analysis_input,
+                reuse_finished=resuming,
+            )
+            # Every expected brief + DATA_PROFILE.md must exist and not be BLOCKED.
+            if not self._blockers(requests, has_datasets=has_visible_datasets):
                 mark_gather_complete(ctx)
         report_wishlist(ctx)
+        self._check_blocked_inputs(
+            requests, has_datasets=has_visible_datasets, allow_blocked=allow_blocked
+        )
         if stop_after == "gather":
             ctx.emit_progress(
                 "Planning: stopped after the sub-agent gather step. Review research_briefs/, then "
@@ -138,7 +189,6 @@ class PlanningRunner:
             return False
 
         # Stage 3: synthesis step (architect writes METHODOLOGY_SPEC.md + DAG_PLAN.yaml)
-        self._check_blocked_inputs(has_datasets=has_visible_datasets, allow_blocked=allow_blocked)
         synthesize(ctx, roles, goal, prepare_files)
         return True
 
@@ -159,25 +209,35 @@ class PlanningRunner:
         )
         return dest
 
-    def _blockers(self, has_datasets: bool) -> list[str]:
-        """Sub-agent outputs that are marked BLOCKED."""
+    def _blockers(self, requests: ResearchRequests, *, has_datasets: bool) -> list[str]:
+        """Missing, empty, or BLOCKED Planning gather outputs."""
         ws = self.ctx.workspace_dir
-        scanned = list_briefs(self.ctx)
-        if has_datasets:  # an empty profile is expected, not a blocker, without datasets
-            scanned.append(ws / "DATA_PROFILE.md")
-        blockers = []
-        for path in scanned:
-            marker = brief_is_blocked(path) if path.exists() else None
+        expected = expected_gather_outputs(self.ctx, requests, has_datasets=has_datasets)
+        expected_set = set(expected)
+        blockers: list[str] = []
+        for path in expected:
+            rel = path.relative_to(ws)
+            if not path.is_file() or path.stat().st_size == 0:
+                blockers.append(f"{rel}: Status: BLOCKED — missing expected output")
+            else:
+                marker = brief_is_blocked(path)
+                if marker:
+                    blockers.append(f"{rel}: {marker}")
+        for path in list_briefs(self.ctx):
+            if path in expected_set:
+                continue
+            marker = brief_is_blocked(path)
             if marker:
                 blockers.append(f"{path.relative_to(ws)}: {marker}")
         return blockers
 
-    def _check_blocked_inputs(self, *, has_datasets: bool, allow_blocked: bool) -> None:
-        """Refuse to synthesize while a sub-agent output is marked BLOCKED."""
-        blockers = self._blockers(has_datasets)
+    def _check_blocked_inputs(
+        self, requests: ResearchRequests, *, has_datasets: bool, allow_blocked: bool
+    ) -> None:
+        """Refuse to synthesize or finish gather while an output is missing or BLOCKED."""
+        blockers = self._blockers(requests, has_datasets=has_datasets)
         if blockers and not allow_blocked:
             self.ctx.emit_progress(
-                f"Planning blocked: {len(blockers)} sub-agent output(s) marked BLOCKED; "
-                "skipping Lead Architect synthesis step."
+                f"Planning blocked: {len(blockers)} sub-agent output(s) missing or BLOCKED."
             )
             raise PlanningBlockedError(blockers)
