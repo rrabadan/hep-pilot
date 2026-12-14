@@ -10,6 +10,8 @@ from orchestrator.environment import EnvironmentManager
 from orchestrator.harness_adapter import (
     AgentResult,
     MockHandler,
+    RateLimitedError,
+    is_rate_limit_text,
 )
 from orchestrator.mcp_client import McpToolClient
 from orchestrator.schemas import (
@@ -188,6 +190,26 @@ class OrchestratorEngine:
         if not bootstrapped:
             self._bootstrap_environment(analysis_input)
 
+        if resume:
+            inflight_changed = False
+            for node in plan.nodes:
+                if node.status in (
+                    NodeStatus.RUNNING,
+                    NodeStatus.TIER1_GATE,
+                    NodeStatus.TIER2_REVIEW,
+                ):
+                    prev = node.status.value
+                    if node.status == NodeStatus.TIER2_REVIEW:
+                        self.node_runner.mark_resume_review_only(node.id)
+                    else:
+                        self.executor.append_attempt_reset(node.id)
+                    node.status = NodeStatus.PENDING
+                    self.ctx.approved_gates.add(node.id)
+                    inflight_changed = True
+                    self.ctx.emit_progress(f"[{node.id}] resuming interrupted node (was {prev})")
+            if inflight_changed:
+                save_dag_plan(plan, dag_path)
+
         if resume and self.ctx.approved_gates:
             tickets_path = self.ctx.workspace_dir / "REGRESSION_TICKETS.md"
             for node in list(plan.nodes):
@@ -216,11 +238,20 @@ class OrchestratorEngine:
                         last_agent = last_entry.get("agent_role") if last_entry else None
                         if last_agent in ("implementer", "adversarial_reviewer"):
                             node.retries = 0
+                            if is_rate_limit_text(node.last_error):
+                                node.last_error = None
                         self.executor.append_attempt_reset(node.id)
                         node.status = NodeStatus.PENDING
                         save_dag_plan(plan, dag_path)
 
-        final_plan = self._run_dag_loop(plan, dag_path)
+        try:
+            final_plan = self._run_dag_loop(plan, dag_path)
+        except RateLimitedError as exc:
+            self.ctx.emit_progress(
+                f"Run paused on LLM usage/rate limit (not counted as a failure): {exc}. "
+                "Resume after quota resets with --resume."
+            )
+            return plan
         self.ctx.emit_progress(
             f"Run finished: complete={final_plan.is_complete()}, "
             f"total_cost=${self.ctx.total_cost:.4f}"

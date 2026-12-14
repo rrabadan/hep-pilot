@@ -12,6 +12,11 @@ from orchestrator.harness_adapter.base import (
 from orchestrator.harness_adapter.claude_code import ClaudeCodeAdapter
 from orchestrator.harness_adapter.generic_cli import GenericCLIAdapter
 from orchestrator.harness_adapter.mock_benchmark import MockAdapter
+from orchestrator.harness_adapter.output_parsers import (
+    RateLimitedError,
+    is_rate_limit_result,
+    is_rate_limit_text,
+)
 from orchestrator.schemas import RoleHarnessConfig
 
 
@@ -42,6 +47,9 @@ __all__ = [
     "MockAdapter",
     "MockHandler",
     "WorkspaceContext",
+    "RateLimitedError",
     "build_agent_prompt",
     "create_adapter",
+    "is_rate_limit_result",
+    "is_rate_limit_text",
 ]

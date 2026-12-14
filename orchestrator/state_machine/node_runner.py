@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from orchestrator.decision_gate import _parse_iso_epoch, evaluate_tier1
+from orchestrator.decision_gate import Tier1Evaluation, _parse_iso_epoch, evaluate_tier1
 from orchestrator.harness_adapter import AgentResult, WorkspaceContext
 from orchestrator.schemas import (
     DagNode,
@@ -37,6 +37,18 @@ def _now_fs_clock() -> float:
         except OSError:
             pass
     return time.time()
+
+
+def _has_nonempty_deliverables(phase_dir: Path, deliverables: list[str]) -> bool:
+    for rel in deliverables:
+        target = phase_dir / rel
+        if not target.exists():
+            return False
+        if target.is_file() and target.stat().st_size == 0:
+            return False
+        if target.is_dir() and not any(target.iterdir()):
+            return False
+    return True
 
 
 def _build_node_facts(
@@ -82,6 +94,11 @@ class NodeRunner:
         self.executor = executor
         self.jobs = jobs
         self._attempt_starts: dict[str, float] = {}
+        self._resume_review_only: set[str] = set()
+
+    def mark_resume_review_only(self, node_id: str) -> None:
+        """Skip implementer+Tier-1 on next run when resuming an interrupted Tier-2 review."""
+        self._resume_review_only.add(node_id)
 
     def last_decision_entry(self, node_id: str) -> dict[str, object] | None:
         """Return the last DECISION_LOG.jsonl entry for `node_id`, or None."""
@@ -216,77 +233,101 @@ class NodeRunner:
         else:
             attempt_started_at = _now_fs_clock()
 
-        impl_ctx = WorkspaceContext(
-            goal=plan.goal,
-            workspace_dir=self.ctx.workspace_dir,
-            repo_root=self.ctx.repo_root,
-            role_name="implementer",
-            node_id=node.id,
-            task_prompt=impl_task_prompt,
-            relevant_files=relevant,
-            open_tickets=open_tickets,
-            retry_feedback=retry_feedback,
-            metadata={"unblinded": True} if node_unblinded else {},
+        skip_impl = (node.id in self._resume_review_only) and _has_nonempty_deliverables(
+            phase_dir, node.deliverables
         )
-        impl_res = self.roles.invoke("implementer", impl_ctx)
-        self.ctx.check_budget()
-
-        pending = self.jobs.find_pending_handle(node.id, attempt_started_at=attempt_started_at)
+        self._resume_review_only.discard(node.id)
         apply_base = {
             "plan": plan, "node": node, "dag_path": dag_path, "spec_path": spec_path,
             "tickets_path": tickets_path, "phase_dir": phase_dir, "review_path": review_path,
-            "prev_snapshot": prev_snapshot, "impl_res": impl_res,
+            "prev_snapshot": prev_snapshot,
         }
-        if pending is not None:
-            job_outcome = Outcome(job_submitted=True)
-            job_facts = _build_node_facts(
-                self.ctx, plan, node, spec_path, is_inplace=is_inplace,
-                jobs_used=self.jobs.jobs_used(node.id),
+        if skip_impl:
+            impl_res = AgentResult(success=True, summary="Resuming Tier-2 review.")
+            t1_eval = Tier1Evaluation(
+                confidence=1.0,
+                decision=GateDecision.ESCALATE_TIER2,
+                rationale="Resuming interrupted Tier-2 review.",
             )
-            job_action = decide(job_outcome, job_facts)
-            if isinstance(job_action, Fail):
-                self.jobs.cancel_node(node.id)
-            else:
-                self._attempt_starts[node.id] = attempt_started_at
-            self.executor.apply(
-                job_action, outcome=job_outcome, rev_res=impl_res,
-                confidence=0.0, deliverable_paths=[], **apply_base,  # type: ignore[arg-type]
+            deliverable_paths = [
+                phase_dir / rel for rel in node.deliverables if (phase_dir / rel).exists()
+            ]
+            self.ctx.emit_progress(
+                f"[{node.id}] deliverables intact; resuming directly at Tier-2 review"
             )
-            return
+        else:
+            impl_ctx = WorkspaceContext(
+                goal=plan.goal,
+                workspace_dir=self.ctx.workspace_dir,
+                repo_root=self.ctx.repo_root,
+                role_name="implementer",
+                node_id=node.id,
+                task_prompt=impl_task_prompt,
+                relevant_files=relevant,
+                open_tickets=open_tickets,
+                retry_feedback=retry_feedback,
+                metadata={"unblinded": True} if node_unblinded else {},
+            )
+            impl_res = self.roles.invoke("implementer", impl_ctx)
+            self.ctx.check_budget()
 
-        self.executor.set_status(plan, node, NodeStatus.TIER1_GATE, dag_path)
-        t1_eval = evaluate_tier1(
-            node=node, agent_result=impl_res, phase_dir=phase_dir, mode=self.ctx.mode,
-            attempt_started_at=attempt_started_at, enforce_deliverable_freshness=not is_inplace,
-            allow_partial_freshness=(prev_snapshot is None or node.retries > 0),
-            is_unblinded=node_unblinded,
-        )
-        node.last_confidence = t1_eval.confidence
-        self.ctx.emit_progress(
-            f"[{node.id}] Tier-1 gate: confidence={t1_eval.confidence:.2f} -> "
-            f"{t1_eval.decision.value} ({truncate_inline(t1_eval.rationale, 120)})"
-        )
+            pending = self.jobs.find_pending_handle(
+                node.id, attempt_started_at=attempt_started_at
+            )
+            if pending is not None:
+                job_outcome = Outcome(job_submitted=True)
+                job_facts = _build_node_facts(
+                    self.ctx, plan, node, spec_path, is_inplace=is_inplace,
+                    jobs_used=self.jobs.jobs_used(node.id),
+                )
+                job_action = decide(job_outcome, job_facts)
+                if isinstance(job_action, Fail):
+                    self.jobs.cancel_node(node.id)
+                else:
+                    self._attempt_starts[node.id] = attempt_started_at
+                self.executor.apply(
+                    job_action, outcome=job_outcome, rev_res=impl_res, impl_res=impl_res,
+                    confidence=0.0, deliverable_paths=[], **apply_base,  # type: ignore[arg-type]
+                )
+                return
 
-        if t1_eval.decision in (GateDecision.RETRY, GateDecision.HALT_HUMAN_GATE):
-            t1_outcome = Outcome(
-                tier1=t1_eval.decision, tier1_findings=tuple(t1_eval.findings),
-                tier1_rationale=t1_eval.rationale,
+            self.executor.set_status(plan, node, NodeStatus.TIER1_GATE, dag_path)
+            t1_eval = evaluate_tier1(
+                node=node, agent_result=impl_res, phase_dir=phase_dir, mode=self.ctx.mode,
+                attempt_started_at=attempt_started_at,
+                enforce_deliverable_freshness=not is_inplace,
+                allow_partial_freshness=(prev_snapshot is None or node.retries > 0),
+                is_unblinded=node_unblinded,
             )
-            t1_facts = _build_node_facts(self.ctx, plan, node, spec_path, is_inplace=is_inplace)
-            self.executor.apply(
-                decide(t1_outcome, t1_facts), outcome=t1_outcome, rev_res=impl_res,
-                confidence=t1_eval.confidence, deliverable_paths=[], **apply_base,  # type: ignore[arg-type]
+            node.last_confidence = t1_eval.confidence
+            self.ctx.emit_progress(
+                f"[{node.id}] Tier-1 gate: confidence={t1_eval.confidence:.2f} -> "
+                f"{t1_eval.decision.value} ({truncate_inline(t1_eval.rationale, 120)})"
             )
-            return
+
+            if t1_eval.decision in (GateDecision.RETRY, GateDecision.HALT_HUMAN_GATE):
+                t1_outcome = Outcome(
+                    tier1=t1_eval.decision, tier1_findings=tuple(t1_eval.findings),
+                    tier1_rationale=t1_eval.rationale,
+                )
+                t1_facts = _build_node_facts(
+                    self.ctx, plan, node, spec_path, is_inplace=is_inplace
+                )
+                self.executor.apply(
+                    decide(t1_outcome, t1_facts), outcome=t1_outcome, rev_res=impl_res,
+                    impl_res=impl_res, confidence=t1_eval.confidence,
+                    deliverable_paths=[], **apply_base,  # type: ignore[arg-type]
+                )
+                return
+            deliverable_paths = [
+                phase_dir / rel for rel in node.deliverables if (phase_dir / rel).exists()
+            ]
 
         # Escalate to Tier-2 Adversarial Reviewer
         self.executor.set_status(plan, node, NodeStatus.TIER2_REVIEW, dag_path)
         pre_open_ids = {
             t.ticket_id for t in parse_regression_tickets(tickets_path) if t.status == "open"
         }
-        deliverable_paths = [
-            phase_dir / rel for rel in node.deliverables if (phase_dir / rel).exists()
-        ]
         reviewer_relevant = dedupe_existing_paths([
             spec_path,
             self.ctx.workspace_dir / "DATA_PROFILE.md",
@@ -371,7 +412,7 @@ class NodeRunner:
         )
         facts = _build_node_facts(self.ctx, plan, node, spec_path, is_inplace=is_inplace)
         self.executor.apply(
-            decide(outcome, facts), outcome=outcome, rev_res=rev_res,
+            decide(outcome, facts), outcome=outcome, rev_res=rev_res, impl_res=impl_res,
             confidence=t1_eval.confidence, deliverable_paths=deliverable_paths, **apply_base,  # type: ignore[arg-type]
         )
 

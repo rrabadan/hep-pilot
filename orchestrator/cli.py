@@ -9,6 +9,7 @@ from pathlib import Path
 import click
 
 from orchestrator.environment import WorkspaceEnvironmentError
+from orchestrator.harness_adapter import RateLimitedError
 from orchestrator.schemas import (
     NodeStatus,
     ResearchRequestsError,
@@ -271,6 +272,14 @@ def run_cmd(
         raise SystemExit(2) from exc
     except ResearchRequestsError as exc:  # RESEARCH_REQUESTS.yaml invalid (plan step or edits)
         raise click.ClickException(f"Invalid Planning input: {exc}") from exc
+    except RateLimitedError as exc:
+        ws_hint = f" --workspace {workspace}" if workspace != Path("workspace") else ""
+        click.echo(
+            f"Run paused on LLM usage/rate limit: {exc}\n"
+            f"Resume after quota resets with: hep-pilot run --resume{ws_hint}",
+            err=True,
+        )
+        raise SystemExit(75) from exc
     except WorkspaceEnvironmentError as exc:
         raise click.ClickException(f"Analysis environment: {exc}") from exc
     except ValueError as exc:
@@ -291,19 +300,32 @@ def run_cmd(
         return
 
     halted_nodes = [n for n in plan.nodes if n.status == NodeStatus.HALTED_HUMAN_GATE]
-    if halted_nodes and not quiet:
-        ids = ", ".join(n.id for n in halted_nodes)
+    inflight_nodes = [
+        n
+        for n in plan.nodes
+        if n.status in (NodeStatus.RUNNING, NodeStatus.TIER1_GATE, NodeStatus.TIER2_REVIEW)
+    ]
+    if (halted_nodes or inflight_nodes) and not quiet:
         needs_input = any(
             ds.blinded for ds in (analysis_input.datasets if analysis_input else [])
         )
         input_hint = " --input <ANALYSIS_INPUT.yaml>" if needs_input else ""
         ws_hint = f" --workspace {workspace}" if workspace != Path("workspace") else ""
-        click.echo(
-            f"Run paused intentionally at human/unblinding gate ({ids}). "
-            f"Resume with: hep-pilot run --resume --approve-gate {halted_nodes[0].id}"
-            f"{ws_hint}{input_hint}",
-            err=True,
-        )
+        if inflight_nodes:
+            ids = ", ".join(n.id for n in inflight_nodes)
+            click.echo(
+                f"Run paused mid-node ({ids}). "
+                f"Resume after quota resets with: hep-pilot run --resume{ws_hint}{input_hint}",
+                err=True,
+            )
+        elif halted_nodes:
+            ids = ", ".join(n.id for n in halted_nodes)
+            click.echo(
+                f"Run paused intentionally at human/unblinding gate ({ids}). "
+                f"Resume with: hep-pilot run --resume --approve-gate {halted_nodes[0].id}"
+                f"{ws_hint}{input_hint}",
+                err=True,
+            )
 
     summary = {
         "analysis_name": plan.analysis_name,

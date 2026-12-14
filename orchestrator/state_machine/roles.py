@@ -8,8 +8,10 @@ from typing import Any
 from orchestrator.harness_adapter import (
     AgentResult,
     HarnessAdapter,
+    RateLimitedError,
     WorkspaceContext,
     create_adapter,
+    is_rate_limit_result,
 )
 from orchestrator.mcp_client import resolve_role_mcp_servers
 from orchestrator.schemas import (
@@ -198,4 +200,8 @@ class RoleRunner:
             detail = truncate_inline(res.error or res.summary)
             done_msg += f" | {detail} [log: {rel_log}]"
         self.ctx.emit_progress(done_msg)
+        if is_rate_limit_result(res):
+            raise RateLimitedError(
+                f"[{ctx.node_id}] {role_name} hit LLM usage/rate limit: {res.error or res.summary}"
+            )
         return res
