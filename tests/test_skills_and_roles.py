@@ -39,6 +39,7 @@ def test_all_roles_and_skills_present_and_valid() -> None:
         "repo-reverse-engineer",
         "hep-stat-validation",
         "plot-inspection",
+        "hep-plotting",
     ]
     for s in expected_skills:
         skill_md = root / "skills" / s / "SKILL.md"
