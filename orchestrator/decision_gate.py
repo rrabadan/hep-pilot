@@ -107,6 +107,7 @@ def evaluate_tier1(
     mode: str,
     attempt_started_at: float | None = None,
     enforce_deliverable_freshness: bool = True,
+    allow_partial_freshness: bool = False,
     is_unblinded: bool | None = None,
 ) -> Tier1Evaluation:
     """Run the deterministic Tier-1 checklist over implementer deliverables and logs."""
@@ -139,9 +140,10 @@ def evaluate_tier1(
         )
 
     fail_findings: list[str] = []
+    advisory: list[str] = []
 
     # 1. Deliverables existence, non-emptiness (file or dir), and freshness
-    missing, empty, stale = [], [], []
+    missing, empty, stale, fresh_delivs = [], [], [], []
     for rel in node.deliverables:
         target = phase_dir / rel
         if not target.exists():
@@ -154,10 +156,19 @@ def evaluate_tier1(
             mtime = _newest_mtime(target)
             if mtime is None or mtime < attempt_started_at:
                 stale.append(rel)
+            else:
+                fresh_delivs.append(rel)
+        else:
+            fresh_delivs.append(rel)
     if missing:
         fail_findings.append(f"Missing deliverables: {', '.join(missing)}")
     if stale:
-        fail_findings.append(f"Stale deliverables: {', '.join(stale)}")
+        if allow_partial_freshness and fresh_delivs:
+            advisory.append(
+                f"Unchanged deliverables reused from earlier attempt: {', '.join(stale)}"
+            )
+        else:
+            fail_findings.append(f"Stale deliverables: {', '.join(stale)}")
     if empty:
         fail_findings.append(f"Empty deliverables: {', '.join(empty)}")
 
@@ -181,7 +192,6 @@ def evaluate_tier1(
         fail_findings.append("No fresh smoke_test.log or passing hep-run command found")
 
     # 4. Advisory non-failing findings (fed to reviewer prompt and retry feedback)
-    advisory: list[str] = []
     if not agent_result.citations:
         advisory.append("No explicit literature/repo citations attached")
 

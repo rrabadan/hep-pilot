@@ -1448,3 +1448,59 @@ def test_gather_missing_outputs_blocks_and_skips_marker(tmp_path: Path) -> None:
         is None
     )
     assert (ws / "research_briefs" / ".gather_complete").is_file()
+
+
+def test_partial_freshness_and_approve_gate_resets_retries_and_commands(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    make_plan(
+        ws,
+        [DagNode(id="mva", name="MVA", description="m", deliverables=["mva.json", "models"])],
+    )
+    phase = ws / "phases" / "mva"
+    phase.mkdir(parents=True)
+    (phase / "models").mkdir()
+    (phase / "models" / "f0.cbm").write_text("m0", encoding="utf-8")
+    old = time.time() - 30.0
+    os.utime(phase / "models" / "f0.cbm", (old, old))
+    os.utime(phase / "models", (old, old))
+
+    attempt = [0]
+
+    def impl_h(role_prompt, ctx, skills, mcps):
+        attempt[0] += 1
+        if attempt[0] == 1:
+            # First attempt fails Tier-1 in gated mode -> HALTED_HUMAN_GATE with retries=0 or >0
+            return AgentResult(success=False, summary="boom", error="boom")
+        # After --approve-gate resume, only mva.json + smoke_test.log are refreshed; models/ reused
+        (phase / "mva.json").write_text('{"wp": 0.9}', encoding="utf-8")
+        (phase / "smoke_test.log").write_text("ok", encoding="utf-8")
+        return AgentResult(success=True, summary="ok", citations=["doc §1"])
+
+    def rev_h(role_prompt, ctx, skills, mcps):
+        write_review(ws, "mva", "APPROVED")
+        return AgentResult(success=True, summary="approved")
+
+    plan = load_dag_plan(ws / "DAG_PLAN.yaml")
+    plan.get_node("mva").retries = 2
+    save_dag_plan(plan, ws / "DAG_PLAN.yaml")
+    (phase / "commands.jsonl").write_text(
+        json.dumps({"timestamp": "2026-12-13T00:00:00+00:00", "kind": "run", "exit_code": 1})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    eng = make_engine(
+        ws, mode="gated", handlers={"implementer": impl_h, "adversarial_reviewer": rev_h}
+    )
+    halted = eng.run(goal="g", resume=True)
+    assert halted is not None and halted.get_node("mva").status == NodeStatus.HALTED_HUMAN_GATE
+    assert halted.get_node("mva").retries == 2
+
+    resumed = eng.run(goal="g", resume=True, approved_gates={"mva"})
+    assert resumed is not None and resumed.is_complete()
+    assert resumed.get_node("mva").retries == 0
+    cmds = [
+        json.loads(line)
+        for line in (phase / "commands.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(r.get("kind") == "attempt_reset" for r in cmds)

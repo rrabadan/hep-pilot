@@ -151,3 +151,42 @@ def test_tier1_blinding_halt_and_legacy_config_compat(tmp_path: Path) -> None:
         node=node, agent_result=res, phase_dir=tmp_path, mode="autonomous", is_unblinded=True,
     )
     assert ev_unblind.decision == GateDecision.RETRY and ev_unblind.confidence == 0.0
+
+
+def test_tier1_partial_freshness_retry_behavior(tmp_path: Path) -> None:
+    node = DagNode(id="mva", name="MVA", description="d", deliverables=["mva.json", "models"])
+    (tmp_path / "mva.json").write_text('{"wp": 0.9}', encoding="utf-8")
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "f0.cbm").write_text("model", encoding="utf-8")
+    (tmp_path / "smoke_test.log").write_text("ok", encoding="utf-8")
+
+    now = time.time()
+    old_ts = now - 30.0
+    os.utime(tmp_path / "models" / "f0.cbm", (old_ts, old_ts))
+    os.utime(tmp_path / "models", (old_ts, old_ts))
+    res = AgentResult(success=True, summary="ok", citations=["core §1"])
+
+    # One fresh deliverable + one reused deliverable passes with allow_partial_freshness=True
+    ev_partial = evaluate_tier1(
+        node=node,
+        agent_result=res,
+        phase_dir=tmp_path,
+        mode="autonomous",
+        attempt_started_at=now - 1.0,
+        allow_partial_freshness=True,
+    )
+    assert ev_partial.decision == GateDecision.ESCALATE_TIER2
+    assert any("Unchanged deliverables reused" in f for f in ev_partial.findings)
+
+    # Zero fresh deliverables still fails even with allow_partial_freshness=True
+    os.utime(tmp_path / "mva.json", (old_ts, old_ts))
+    ev_all_stale = evaluate_tier1(
+        node=node,
+        agent_result=res,
+        phase_dir=tmp_path,
+        mode="autonomous",
+        attempt_started_at=now - 1.0,
+        allow_partial_freshness=True,
+    )
+    assert ev_all_stale.decision == GateDecision.RETRY
+    assert any("Stale deliverables" in f for f in ev_all_stale.findings)

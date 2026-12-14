@@ -258,6 +258,7 @@ class NodeRunner:
         t1_eval = evaluate_tier1(
             node=node, agent_result=impl_res, phase_dir=phase_dir, mode=self.ctx.mode,
             attempt_started_at=attempt_started_at, enforce_deliverable_freshness=not is_inplace,
+            allow_partial_freshness=(prev_snapshot is None or node.retries > 0),
             is_unblinded=node_unblinded,
         )
         node.last_confidence = t1_eval.confidence

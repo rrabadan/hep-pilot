@@ -213,6 +213,10 @@ class OrchestratorEngine:
                             ticket_ids=ticket_ids,
                         )
                     else:
+                        last_agent = last_entry.get("agent_role") if last_entry else None
+                        if last_agent in ("implementer", "adversarial_reviewer"):
+                            node.retries = 0
+                        self.executor.append_attempt_reset(node.id)
                         node.status = NodeStatus.PENDING
                         save_dag_plan(plan, dag_path)
 

@@ -452,7 +452,7 @@ class Executor:
             )
         node.status = NodeStatus.PENDING
         save_dag_plan(plan, dag_path)
-        self._append_attempt_reset(node.id)
+        self.append_attempt_reset(node.id)
         self.ctx.decision_logger.log(
             DecisionLogEntry(
                 node_id=node.id,
@@ -467,7 +467,7 @@ class Executor:
             f"[{node.id}] retry {node.retries}/{max_retries} scheduled: {truncate_inline(reason)}"
         )
 
-    def _append_attempt_reset(self, node_id: str) -> None:
+    def append_attempt_reset(self, node_id: str) -> None:
         log_path = self.ctx.workspace_dir / "phases" / node_id / "commands.jsonl"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         record = {
