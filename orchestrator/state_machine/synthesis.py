@@ -9,6 +9,7 @@ from orchestrator.harness_adapter import (
 )
 from orchestrator.schemas import (
     DecisionLogEntry,
+    load_dag_plan,
 )
 from orchestrator.state_machine.context import RunContext, dedupe_existing_paths
 from orchestrator.state_machine.research import list_briefs
@@ -45,6 +46,7 @@ def synthesize(ctx: RunContext, roles: RoleRunner, goal: str, prepare_files: lis
             f"Lead Architect synthesis step failed: {synth_res.error or synth_res.summary}"
         )
     ctx.check_budget()
+    load_dag_plan(ctx.workspace_dir / "DAG_PLAN.yaml")
 
     ctx.decision_logger.log(
         DecisionLogEntry(

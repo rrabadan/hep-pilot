@@ -41,6 +41,7 @@ class DagNode(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     deliverables: list[str] = Field(default_factory=list)
     human_gate: bool = False
+    gate_reason: str | None = None
     requires_unblinded_data: bool = False
     status: NodeStatus = NodeStatus.PENDING
     retries: int = 0
@@ -106,11 +107,24 @@ class DagPlan(BaseModel):
             raise ValueError("Cycle detected in DAG_PLAN.yaml")
 
         for node in self.nodes:
+            if node.human_gate and not (node.gate_reason or "").strip():
+                raise ValueError(
+                    f"Node '{node.id}' sets human_gate=True and must provide a "
+                    "non-empty gate_reason."
+                )
             if node.requires_unblinded_data and not node.human_gate:
                 raise ValueError(
                     f"Node '{node.id}' sets requires_unblinded_data=True and must set "
                     "human_gate=True."
                 )
+            if node.requires_unblinded_data:
+                for desc_id in self.downstream_nodes(node.id):
+                    if desc_id != "result" or children[desc_id]:
+                        raise ValueError(
+                            f"Node '{desc_id}' runs after unblinding node '{node.id}'; "
+                            "only the terminal 'result' node may depend on an unblinding node "
+                            "(move systematics and other analysis nodes upstream)."
+                        )
         return self
 
     def ancestors(self, node_id: str) -> list[str]:

@@ -142,6 +142,7 @@ def test_engine_awaiting_job_overlap_gate_halt_and_collect(tmp_path: Path) -> No
                 depends_on=["prep"],
                 deliverables=["fit.json"],
                 human_gate=True,
+                gate_reason="Approve before unblinding",
                 requires_unblinded_data=True,
             ),
         ],
