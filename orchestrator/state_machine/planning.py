@@ -191,7 +191,7 @@ class PlanningRunner:
             return False
 
         # Stage 3: synthesis step (architect writes METHODOLOGY_SPEC.md + DAG_PLAN.yaml)
-        synthesize(ctx, roles, goal, prepare_files)
+        synthesize(ctx, roles, goal, prepare_files, requests=requests)
         return True
 
     def _archive_stale_artifacts(self) -> Path | None:

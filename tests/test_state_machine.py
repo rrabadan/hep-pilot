@@ -1403,9 +1403,24 @@ def test_gather_missing_outputs_blocks_and_skips_marker(tmp_path: Path) -> None:
         datasets=[DatasetInput(path="data.root", blinded=False)],
     )
     prompts: dict[str, tuple[str, dict[str, object]]] = {}
+    synth_briefs: list[str] = []
     write_expected = [False]
 
     def arch_h(role_prompt, ctx, skills, mcps):
+        if ctx.pass_name == "synthesize":
+            synth_briefs[:] = [
+                p.name for p in ctx.relevant_files if p.parent.name == "research_briefs"
+            ]
+            (ws / "METHODOLOGY_SPEC.md").write_text("# Spec\n", encoding="utf-8")
+            save_dag_plan(
+                DagPlan(
+                    analysis_name="t",
+                    goal=ctx.goal,
+                    nodes=[DagNode(id="sel", name="Sel", description="S", deliverables=["s.json"])],
+                ),
+                ws / "DAG_PLAN.yaml",
+            )
+            return AgentResult(success=True, summary="synth")
         (ws / "RESEARCH_REQUESTS.yaml").write_text(
             "goal: Measure g\nliterature_queries:\n"
             "  - {id: L1, topic: Sel, query: Q}\n"
@@ -1456,6 +1471,11 @@ def test_gather_missing_outputs_blocks_and_skips_marker(tmp_path: Path) -> None:
         is None
     )
     assert (ws / "research_briefs" / ".gather_complete").is_file()
+
+    # Duplicate/stray brief must not be passed to synthesis
+    (ws / "research_briefs" / "lit_planning_lit_L1.md").write_text("# Dup\n", encoding="utf-8")
+    assert eng.run(goal="Measure g", analysis_input=manifest, resume=True, planning_only=True)
+    assert synth_briefs == ["lit_L1.md"]
 
 
 def test_partial_freshness_and_approve_gate_resets_retries_and_commands(tmp_path: Path) -> None:
