@@ -310,7 +310,6 @@ class NodeRunner:
                 node=node, agent_result=impl_res, phase_dir=phase_dir, mode=self.ctx.mode,
                 attempt_started_at=attempt_started_at,
                 enforce_deliverable_freshness=not is_inplace,
-                allow_partial_freshness=(prev_snapshot is None or node.retries > 0),
                 is_unblinded=node_unblinded,
             )
             node.last_confidence = t1_eval.confidence
@@ -360,7 +359,7 @@ class NodeRunner:
             self.ctx.workspace_dir / "INDEXED_REFERENCES.yaml",
             *(sorted(briefs_dir.glob("*.md")) if briefs_dir.exists() else []),
             *deliverable_paths,
-            phase_dir / "smoke_test.log",
+            phase_dir / "commands.jsonl",
             *self._collect_upstream_deliverables(plan, node),
             *prev_snapshot_files,
         ])

@@ -9,22 +9,18 @@ import pytest
 from orchestrator.decision_gate import evaluate_tier1
 from orchestrator.harness_adapter import AgentResult
 from orchestrator.schemas import DagNode, GateDecision, Tier1Config, load_thresholds_config
-from tests.conftest import REPO_ROOT
+from tests.conftest import REPO_ROOT, log_passing_run
 
 
 def _setup_passing_phase(phase_dir: Path, *, rel: str = "out.json") -> None:
     (phase_dir / rel).write_text('{"ok": true}', encoding="utf-8")
-    (phase_dir / "smoke_test.log").write_text("ok", encoding="utf-8")
+    log_passing_run(phase_dir)
 
 
 @pytest.mark.parametrize(
     ("case", "mode", "fresh", "expected_dec", "expected_conf", "finding_sub"),
     [
         ("pass_clean", "autonomous", True, GateDecision.ESCALATE_TIER2, 1.0, None),
-        (
-            "pass_with_advisory", "autonomous", True,
-            GateDecision.ESCALATE_TIER2, 1.0, "closure_pull",
-        ),
         ("fail_agent_error", "autonomous", True, GateDecision.RETRY, 0.0, "agent_execution_failed"),
         ("fail_missing_deliv", "autonomous", True, GateDecision.RETRY, 0.0, "Missing deliverables"),
         (
@@ -37,8 +33,8 @@ def _setup_passing_phase(phase_dir: Path, *, rel: str = "out.json") -> None:
         ("pass_stale_waived_inplace", "autonomous", False, GateDecision.ESCALATE_TIER2, 1.0, None),
         ("fail_blocked_deliv", "autonomous", True, GateDecision.RETRY, 0.0, "BLOCKED"),
         (
-            "fail_no_smoke_or_run", "autonomous", True,
-            GateDecision.RETRY, 0.0, "No fresh smoke_test.log",
+            "fail_no_passing_run", "autonomous", True,
+            GateDecision.RETRY, 0.0, "No passing hep-run",
         ),
         (
             "fail_latest_hep_run", "autonomous", True,
@@ -51,9 +47,7 @@ def test_tier1_checklist(
     expected_dec: GateDecision, expected_conf: float, finding_sub: str | None,
 ) -> None:
     deliv = "dir_out" if case == "fail_empty_dir" else "out.json"
-    if case == "pass_with_advisory":
-        delivs = ["fit_results.json", "stat_validation.json"]
-    elif case == "fail_blocked_deliv":
+    if case == "fail_blocked_deliv":
         delivs = ["audit.md"]
     else:
         delivs = [deliv]
@@ -65,22 +59,16 @@ def test_tier1_checklist(
 
     if case == "pass_clean":
         _setup_passing_phase(tmp_path)
-    elif case == "pass_with_advisory":
-        (tmp_path / "fit_results.json").write_text(json.dumps({"n_sideband": 0}), encoding="utf-8")
-        (tmp_path / "stat_validation.json").write_text(
-            json.dumps({"closure_pull": 2.5}), encoding="utf-8",
-        )
-        (tmp_path / "smoke_test.log").write_text("ok", encoding="utf-8")
     elif case == "fail_agent_error":
         _setup_passing_phase(tmp_path)
     elif case in ("fail_missing_deliv", "fail_missing_gated"):
-        (tmp_path / "smoke_test.log").write_text("ok", encoding="utf-8")
+        log_passing_run(tmp_path)
     elif case == "fail_empty_file":
         (tmp_path / "out.json").write_text("", encoding="utf-8")
-        (tmp_path / "smoke_test.log").write_text("ok", encoding="utf-8")
+        log_passing_run(tmp_path)
     elif case == "fail_empty_dir":
         (tmp_path / "dir_out").mkdir()
-        (tmp_path / "smoke_test.log").write_text("ok", encoding="utf-8")
+        log_passing_run(tmp_path)
     elif case in ("fail_stale_deliv", "pass_stale_waived_inplace"):
         _setup_passing_phase(tmp_path)
         os.utime(tmp_path / "out.json", (old_ts, old_ts))
@@ -89,14 +77,11 @@ def test_tier1_checklist(
         (tmp_path / "audit.md").write_text(
             "# Audit\n\nStatus: BLOCKED — no data\n", encoding="utf-8",
         )
-        (tmp_path / "smoke_test.log").write_text("ok", encoding="utf-8")
-    elif case == "fail_no_smoke_or_run":
+        log_passing_run(tmp_path)
+    elif case == "fail_no_passing_run":
         (tmp_path / "out.json").write_text('{"ok": true}', encoding="utf-8")
     elif case == "fail_latest_hep_run":
         (tmp_path / "out.json").write_text('{"ok": true}', encoding="utf-8")
-        smoke = tmp_path / "smoke_test.log"
-        smoke.write_text("old", encoding="utf-8")
-        os.utime(smoke, (old_ts, old_ts))
         old_iso = datetime.fromtimestamp(old_ts, tz=UTC).isoformat(timespec="seconds")
         now_iso = datetime.fromtimestamp(now, tz=UTC).isoformat(timespec="seconds")
         (tmp_path / "commands.jsonl").write_text(
@@ -158,7 +143,7 @@ def test_tier1_partial_freshness_retry_behavior(tmp_path: Path) -> None:
     (tmp_path / "mva.json").write_text('{"wp": 0.9}', encoding="utf-8")
     (tmp_path / "models").mkdir()
     (tmp_path / "models" / "f0.cbm").write_text("model", encoding="utf-8")
-    (tmp_path / "smoke_test.log").write_text("ok", encoding="utf-8")
+    log_passing_run(tmp_path)
     now = time.time()
     old_ts = now - 30.0
     os.utime(tmp_path / "models" / "f0.cbm", (old_ts, old_ts))
@@ -169,7 +154,7 @@ def test_tier1_partial_freshness_retry_behavior(tmp_path: Path) -> None:
             node=node,
             agent_result=AgentResult(success=True, summary="ok", citations=["core §1"]),
             phase_dir=tmp_path, mode="autonomous",
-            attempt_started_at=now - 1.0, allow_partial_freshness=True,
+            attempt_started_at=now - 1.0,
         )
 
     ev_partial = run()

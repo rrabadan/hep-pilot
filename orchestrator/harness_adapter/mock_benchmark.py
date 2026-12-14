@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 from orchestrator.harness_adapter.base import (
@@ -28,6 +29,17 @@ from orchestrator.schemas import (
     save_dag_plan,
     save_research_requests,
 )
+
+
+def _record_run(phase_dir: Path, exit_code: int) -> None:
+    """Append a `hep-run`-style record so Tier-1 sees the scripted run."""
+    rec = {
+        "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+        "kind": "run",
+        "exit_code": exit_code,
+    }
+    with (phase_dir / "commands.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
 
 
 class MockAdapter(HarnessAdapter):
@@ -404,6 +416,7 @@ print(f"Selected {{len(selected)}}/{{c_total}} events in [{{M_LOW}}, {{M_HIGH}}]
                 check=True,
             )
             (phase_dir / "smoke_test.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
+            _record_run(phase_dir, proc.returncode)
             return AgentResult(
                 success=True,
                 summary=f"Implemented event_selection with mass window [{m_low}, {m_high}] GeV.",
@@ -474,6 +487,7 @@ print(f"Fit complete: mZ={{fit_results['fitted_mZ_gev']}} GeV, sideband={{len(si
                 check=True,
             )
             (phase_dir / "smoke_test.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
+            _record_run(phase_dir, proc.returncode)
             return AgentResult(
                 success=True,
                 summary="Implemented stat_fit and computed signal yield & validation metrics.",
@@ -540,6 +554,7 @@ print("Generated m_mumu_distribution.svg")
                 check=True,
             )
             (phase_dir / "smoke_test.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
+            _record_run(phase_dir, proc.returncode)
             return AgentResult(
                 success=True,
                 summary="Generated dimuon invariant mass SVG plot and smoke test log.",

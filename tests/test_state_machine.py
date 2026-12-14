@@ -56,6 +56,7 @@ from orchestrator.state_machine.research import _blocked_outputs, _finished_turn
 from orchestrator.telemetry import ProvenanceLogger, sha256_file
 from tests.conftest import (
     REPO_ROOT,
+    log_passing_run,
     make_engine,
     make_impl,
     make_plan,
@@ -267,7 +268,7 @@ def test_cross_phase_context_and_research_brief_handoffs(tmp_path: Path) -> None
         pdir.mkdir(parents=True, exist_ok=True)
         fname = "a_out.json" if ctx.node_id == "step_a" else "b_out.json"
         (pdir / fname).write_text("{}", encoding="utf-8")
-        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        log_passing_run(pdir)
         if ctx.node_id == "step_b":
             captured["step_b_impl_relevant"] = list(ctx.relevant_files)
             return AgentResult(success=True, summary="done step_b", citations=["core1 §1"])
@@ -302,7 +303,7 @@ def test_cross_phase_context_and_research_brief_handoffs(tmp_path: Path) -> None
     b_rev_rel = captured["step_b_rev_relevant"]
     for p in (
         ws / "METHODOLOGY_SPEC.md", ws / "DATA_PROFILE.md", ws / "INDEXED_REFERENCES.yaml",
-        ws / "research_briefs" / "lit_1.md", ws / "phases" / "step_b" / "smoke_test.log",
+        ws / "research_briefs" / "lit_1.md", ws / "phases" / "step_b" / "commands.jsonl",
         ws / "phases" / "step_a" / "a_out.json",
     ):
         assert p in b_rev_rel  # type: ignore[operator]
@@ -330,7 +331,7 @@ def test_transcripts_and_live_progress_logging(tmp_path: Path) -> None:
                 input_tokens=80, output_tokens=15, cost_usd=0.001,
             )
         (pdir / "out.json").write_text("{}", encoding="utf-8")
-        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        log_passing_run(pdir)
         return AgentResult(
             success=True, summary="fit ok", citations=["core1 §1"], raw_output="final stdout",
             input_tokens=90, output_tokens=25, cost_usd=0.002,
@@ -571,13 +572,13 @@ def test_p0_full_invalidation_preserves_scripts_resets_gate_and_rejects_noop(
                 (pdir / "script.py").write_text("# working\n", encoding="utf-8")
                 (pdir / "a.json").write_text('{"x": 1}', encoding="utf-8")
                 (pdir / "big.bin").write_bytes(b"x" * 150)
-                (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+                log_passing_run(pdir)
             elif allow_fix["ok"]:
                 (pdir / "a.json").write_text('{"x": 2}', encoding="utf-8")
-                (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+                log_passing_run(pdir)
             return AgentResult(success=True, summary="ran a", citations=["core §1"])
         (pdir / f"{ctx.node_id}.json").write_text('{"y": 2}', encoding="utf-8")
-        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        log_passing_run(pdir)
         return AgentResult(success=True, summary=f"ran {ctx.node_id}", citations=["core §1"])
 
     def rev(role_prompt, ctx, skills, mcps):
@@ -603,7 +604,6 @@ def test_p0_full_invalidation_preserves_scripts_resets_gate_and_rejects_noop(
     assert plan.get_node("a").status == NodeStatus.HALTED_HUMAN_GATE
     assert (ws / "phases" / "a" / "script.py").is_file()
     assert not (ws / "phases" / "a" / "REVIEW_a.md").exists()
-    assert not (ws / "phases" / "a" / "smoke_test.log").exists()
     snap_root = next((ws / ".invalidated").glob("*_TKT-FULL"))
     assert (snap_root / "a" / "a.json").is_file() and not (snap_root / "a" / "big.bin").exists()
     assert (snap_root / "b" / "b.json").is_file()
@@ -677,7 +677,7 @@ def test_p0_inplace_rerun_comparison_and_downstream_impact(
         else:
             rel = "e.json" if ctx.node_id == "eff" else "fit.json"
             (pdir / rel).write_text("{}", encoding="utf-8")
-        (pdir / "smoke_test.log").write_text("ok", encoding="utf-8")
+        log_passing_run(pdir)
         return AgentResult(success=True, summary="ok", citations=["core §1"])
 
     def rev(role_prompt, ctx, skills, mcps):
