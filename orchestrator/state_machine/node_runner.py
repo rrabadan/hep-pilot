@@ -100,6 +100,19 @@ class NodeRunner:
         """Skip implementer+Tier-1 on next run when resuming an interrupted Tier-2 review."""
         self._resume_review_only.add(node_id)
 
+    def _log_stage(
+        self, node_id: str, tag: str, proposal: str, *, confidence: float | None = None
+    ) -> None:
+        self.ctx.decision_logger.log(
+            DecisionLogEntry(
+                node_id=node_id,
+                agent_role="orchestrator",
+                proposal=proposal,
+                tier1_confidence=confidence,
+                tier2_verdict=tag,
+            )
+        )
+
     def last_decision_entry(self, node_id: str) -> dict[str, object] | None:
         """Return the last DECISION_LOG.jsonl entry for `node_id`, or None."""
         log_path = self.ctx.workspace_dir / "DECISION_LOG.jsonl"
@@ -157,12 +170,13 @@ class NodeRunner:
         phase_dir.mkdir(parents=True, exist_ok=True)
         self.executor.set_status(plan, node, NodeStatus.RUNNING, dag_path)
         if collect_handle is not None:
-            self.ctx.emit_progress(
-                f"[{node.id}] collecting finished job {collect_handle.job_id}"
-            )
+            start_msg = f"Collecting finished job {collect_handle.job_id}"
+            self.ctx.emit_progress(f"[{node.id}] collecting finished job {collect_handle.job_id}")
         else:
             attempt = f" (attempt {node.retries + 1})" if node.retries > 0 else ""
+            start_msg = f"Starting node '{node.name}'{attempt}"
             self.ctx.emit_progress(f"[{node.id}] starting node '{node.name}'{attempt}")
+        self._log_stage(node.id, "node_started", start_msg)
 
         open_tickets = [
             t for t in parse_regression_tickets(tickets_path)
@@ -300,6 +314,12 @@ class NodeRunner:
                 is_unblinded=node_unblinded,
             )
             node.last_confidence = t1_eval.confidence
+            self._log_stage(
+                node.id,
+                f"tier1_{t1_eval.decision.value}",
+                t1_eval.rationale,
+                confidence=t1_eval.confidence,
+            )
             self.ctx.emit_progress(
                 f"[{node.id}] Tier-1 gate: confidence={t1_eval.confidence:.2f} -> "
                 f"{t1_eval.decision.value} ({truncate_inline(t1_eval.rationale, 120)})"
@@ -325,6 +345,12 @@ class NodeRunner:
 
         # Escalate to Tier-2 Adversarial Reviewer
         self.executor.set_status(plan, node, NodeStatus.TIER2_REVIEW, dag_path)
+        self._log_stage(
+            node.id,
+            "tier2_started",
+            f"Starting Tier-2 review for '{node.id}'",
+            confidence=t1_eval.confidence,
+        )
         pre_open_ids = {
             t.ticket_id for t in parse_regression_tickets(tickets_path) if t.status == "open"
         }

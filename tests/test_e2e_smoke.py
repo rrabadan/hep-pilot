@@ -72,7 +72,9 @@ def test_e2e_autonomous_benchmark_with_regression_routing(tmp_path: Path) -> Non
     dec_entries = [
         json.loads(line) for line in (ws / "DECISION_LOG.jsonl").read_text().splitlines()
     ]
-    assert any("regressed->event_selection" in (e.get("tier2_verdict") or "") for e in dec_entries)
+    verdicts = {e.get("tier2_verdict") or "" for e in dec_entries}
+    assert any("regressed->event_selection" in v for v in verdicts)
+    assert {"node_started", "tier1_escalate_tier2", "tier2_started"} <= verdicts
 
     prov_entries = [json.loads(line) for line in (ws / "provenance.jsonl").read_text().splitlines()]
     assert len(prov_entries) >= 4

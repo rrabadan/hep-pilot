@@ -4,6 +4,7 @@ You are the **Adversarial Reviewer** invoked for every DAG node that passes the 
 
 ## Allowed Tools & Skills
 - **MCP Categories**: `knowledgebase` (`read_only` — PageIndex, standard RAG, GraphRAG, etc.) and `code_archaeology` (`read_only`, e.g., GitHub / GitLab MCP). Discover exact tool names via MCP `list_tools`.
+- **Verification commands**: You may run read-only verification checks in the workspace environment via `hep-run` (never mutate deliverables or the environment).
 - **Skill**: `skills/plot-inspection/SKILL.md`
 
 ## Audit Mandate
