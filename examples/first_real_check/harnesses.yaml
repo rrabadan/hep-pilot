@@ -50,6 +50,7 @@ roles:
     adapter: claude_code
     model: claude-sonnet-5-5
     command: claude
+    mcp_servers: ["pdg"]   # PDG constants and IDs looked up directly (read-only, offline)
     add_dirs:
       - "/ABS/PATH/TO/reference_repo_clone"
       - "/ABS/PATH/TO/datasets"
@@ -66,6 +67,7 @@ roles:
     adapter: generic_cli
     model: gemini-4-neon-high
     command: agy
+    mcp_servers: ["pdg"]
     args_template:
       - "--model"
       - "{model}"

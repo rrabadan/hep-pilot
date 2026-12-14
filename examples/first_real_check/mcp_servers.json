@@ -29,7 +29,7 @@
         "/ABS/PATH/TO/pdg-mcp",
         "pdg-mcp"
       ],
-      "description": "PDG Review of Particle Physics (../pdg-mcp): offline constants, branching fractions, measurements. Bound only to lead_architect via mcp_servers."
+      "description": "PDG Review of Particle Physics (../pdg-mcp): offline constants, branching fractions, measurements. Bound via mcp_servers to lead_architect, implementer, and adversarial_reviewer."
     }
   }
 }

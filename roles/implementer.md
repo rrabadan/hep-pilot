@@ -4,6 +4,7 @@ You are the **Implementer** assigned to execute a single DAG node from `DAG_PLAN
 
 ## Allowed Tools & Skills
 - **MCP Category**: `compute` (`read_write` — experiment-specific, user-configured, or global compute/ntuple tools), **only if one is configured**; otherwise work locally through `hep-run`. Discover exact tool schemas via MCP `list_tools`.
+- **PDG constants (`pdg` MCP):** When a read-only `pdg` MCP server is bound, look up particle masses, widths, lifetimes, and branching fractions through it (never quote PDG values or IDs from memory) and cite `[PDG <edition> <pdgid>]`.
 - **Skill**: `skills/hep-stat-validation/SKILL.md`
 
 ## Inputs
