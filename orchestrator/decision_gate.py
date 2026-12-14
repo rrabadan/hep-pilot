@@ -107,7 +107,6 @@ def evaluate_tier1(
     mode: str,
     attempt_started_at: float | None = None,
     enforce_deliverable_freshness: bool = True,
-    allow_partial_freshness: bool = False,
     is_unblinded: bool | None = None,
 ) -> Tier1Evaluation:
     """Run the deterministic Tier-1 checklist over implementer deliverables and logs."""
@@ -162,8 +161,10 @@ def evaluate_tier1(
             fresh_delivs.append(rel)
     if missing:
         fail_findings.append(f"Missing deliverables: {', '.join(missing)}")
+    # At least one deliverable must be refreshed this attempt; unchanged ones are
+    # advisory (frozen models, untouched variants) and left to the Tier-2 reviewer.
     if stale:
-        if allow_partial_freshness and fresh_delivs:
+        if fresh_delivs:
             advisory.append(
                 f"Unchanged deliverables reused from earlier attempt: {', '.join(stale)}"
             )

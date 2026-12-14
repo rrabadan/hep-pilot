@@ -169,7 +169,7 @@ def test_tier1_partial_freshness_retry_behavior(tmp_path: Path) -> None:
             node=node,
             agent_result=AgentResult(success=True, summary="ok", citations=["core §1"]),
             phase_dir=tmp_path, mode="autonomous",
-            attempt_started_at=now - 1.0, allow_partial_freshness=True,
+            attempt_started_at=now - 1.0,
         )
 
     ev_partial = run()
