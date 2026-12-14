@@ -111,7 +111,9 @@ class PlanningRunner:
         prepare_files: list[Path] = []
         repo_states = {}
         if analysis_input is not None:
-            prepare_files, repo_states = prepare(ctx, analysis_input, catalog_names)
+            prepare_files, repo_states = prepare(
+                ctx, analysis_input, catalog_names, reuse_existing=reuse_research
+            )
         if catalog is not None:
             prepare_files.append(catalog)
         env_files = [

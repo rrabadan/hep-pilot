@@ -12,7 +12,9 @@ from orchestrator.harness_adapter import AgentResult
 from orchestrator.repo_state import capture_repo_state
 from orchestrator.schemas import (
     AnalysisInput,
+    ReferenceDocument,
     ReferenceRepo,
+    ReferenceSpec,
     ThresholdsConfig,
     Tier1Config,
 )
@@ -80,14 +82,15 @@ def test_planning_logs_repo_state_and_gives_it_to_the_archaeologist(
         thresholds=ThresholdsConfig(tier1=Tier1Config()),
         handlers={"lead_architect": arch, "sub_code_archaeologist": rea},
     )
-    engine.run(
+    manifest = AnalysisInput(
         goal="g",
-        analysis_input=AnalysisInput(
-            goal="g", reference_repos=[ReferenceRepo(url=str(repo), provider="local", ref="feat/x")]
-        ),
-        stop_after="gather",
+        references=ReferenceSpec(core=[ReferenceDocument(source="ref1", doc_id="ref1")]),
+        reference_repos=[ReferenceRepo(url=str(repo), provider="local", ref="feat/x")],
     )
+    engine.run(goal="g", analysis_input=manifest, stop_after="gather")
     commit = capture_repo_state(repo).commit or ""
     assert f"commit {commit[:12]}" in seen[0] and "working tree clean" in seen[0]
-    log = (ws / "DECISION_LOG.jsonl").read_text(encoding="utf-8")
-    assert "planning_repo_state" in log and commit in log
+    engine.run(goal="g", analysis_input=manifest, resume=True, stop_after="gather")
+    log_lines = (ws / "DECISION_LOG.jsonl").read_text(encoding="utf-8").splitlines()
+    assert sum("planning_repo_state" in ln and commit in ln for ln in log_lines) == 1
+    assert sum("planning_ingest" in ln for ln in log_lines) == 1
