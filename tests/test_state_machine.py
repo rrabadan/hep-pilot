@@ -234,6 +234,8 @@ def test_tier2_rejected_verdict_triggers_retry_and_passes_feedback(tmp_path: Pat
     assert (ws / "phases" / "event_selection" / "REVIEW_event_selection.md") in impl_calls[1][
         "relevant_files"
     ]  # type: ignore[operator]
+    archived_rev = ws / "phases" / "event_selection" / "REVIEW_event_selection.attempt1.md"
+    assert archived_rev.is_file() and "REJECTED" in archived_rev.read_text(encoding="utf-8")
 
 
 def test_cross_phase_context_and_research_brief_handoffs(tmp_path: Path) -> None:
