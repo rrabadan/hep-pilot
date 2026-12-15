@@ -1141,6 +1141,24 @@ def test_p1a_amendment_validation_guards(tmp_path: Path) -> None:
     spec_path.write_text("# Spec\n## Amendment 1 (a)\n## Amendment 2 (b)\n", encoding="utf-8")
     assert count_spec_amendments(spec_path) == 2
 
+    prof_path = ws / "DATA_PROFILE.md"
+    old_prof = "# Profile\nOriginal.\n"
+    spec_path.write_text(old_spec + "## Amendment 1 (b)\n", encoding="utf-8")
+    _save([n_a, n_b])
+    for prof_txt, ok in [
+        (old_prof, True),
+        (old_prof + "## Data Note\nExtra.\n", True),
+        ("# Overwrote\n", False),
+    ]:
+        prof_path.write_text(prof_txt, encoding="utf-8")
+        p_out, err = validate_spec_amendment(
+            old_spec=old_spec, spec_path=spec_path, dag_path=dag_path, old_nodes_by_id=old_by_id,
+            amend_res=ok_res, old_profile=old_prof, profile_path=prof_path,
+        )
+        assert (p_out is not None and err is None) if ok else (
+            p_out is None and err is not None and "DATA_PROFILE.md was not strictly appended" in err
+        )
+
 
 def test_p1a_post_unblinding_amendment_freeze_and_approve(tmp_path: Path) -> None:
     ws, blind_dir = tmp_path / "ws", tmp_path / "blind"

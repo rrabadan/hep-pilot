@@ -38,6 +38,8 @@ def validate_spec_amendment(
     dag_path: Path,
     old_nodes_by_id: dict[str, DagNode],
     amend_res: AgentResult,
+    old_profile: str | None = None,
+    profile_path: Path | None = None,
 ) -> tuple[DagPlan | None, str | None]:
     """Fail-closed validation of METHODOLOGY_SPEC.md and DAG_PLAN.yaml after an amend pass."""
     if not amend_res.success:
@@ -48,6 +50,12 @@ def validate_spec_amendment(
     old_trimmed = old_spec.rstrip()
     if not new_trimmed.startswith(old_trimmed) or len(new_trimmed) <= len(old_trimmed):
         return None, "METHODOLOGY_SPEC.md was not strictly appended to"
+    if old_profile is not None and profile_path is not None:
+        if not profile_path.is_file():
+            return None, "DATA_PROFILE.md missing after amendment"
+        new_prof = profile_path.read_text(encoding="utf-8").rstrip()
+        if not new_prof.startswith(old_profile.rstrip()):
+            return None, "DATA_PROFILE.md was not strictly appended to"
     try:
         updated_plan = load_dag_plan(dag_path)
     except Exception as exc:
@@ -104,18 +112,19 @@ class AmendmentHandler:
     ) -> AmendmentResult:
         """Snapshot, run lead_architect amend pass, validate/rollback, and merge DAG."""
         old_spec = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
+        profile_path = self.ctx.workspace_dir / "DATA_PROFILE.md"
+        old_profile = profile_path.read_text(encoding="utf-8") if profile_path.is_file() else None
         next_n = count_spec_amendments(spec_path) + 1
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         snap_dir = self.ctx.workspace_dir / ".invalidated" / f"{stamp}_amendment_{node.id}"
         snap_dir.mkdir(parents=True, exist_ok=True)
-        for p in (spec_path, dag_path):
+        for p in (spec_path, dag_path, profile_path):
             if p.exists():
                 shutil.copy2(p, snap_dir / p.name)
 
         old_nodes_by_id = {n.id: n.model_copy(deep=True) for n in plan.nodes}
         amend_relevant = dedupe_existing_paths([
-            spec_path, dag_path, self.ctx.workspace_dir / "DATA_PROFILE.md",
-            review_path, *deliverable_paths,
+            spec_path, dag_path, profile_path, review_path, *deliverable_paths,
         ])
         amend_ctx = WorkspaceContext(
             goal=plan.goal,
@@ -127,10 +136,14 @@ class AmendmentHandler:
             task_prompt=(
                 f"Amend METHODOLOGY_SPEC.md per {review_path.name}: append "
                 f"`## Amendment {next_n} ({node.id}) — <title>` with empirical evidence and "
-                "citations (justifying any deviation from a core reference). You may edit or add "
-                "non-approved nodes in DAG_PLAN.yaml, but never modify approved nodes' ids, "
-                "depends_on, or deliverables, and never flip human_gate or "
-                "requires_unblinded_data on any existing node."
+                "citations (justifying any deviation from a core reference). When the finding "
+                "concerns the input data (e.g., missing MC counters, unexpected schema/branches, "
+                "or data anomalies), also append a short "
+                f"`## Data Note — Amendment {next_n} ({node.id})` section to DATA_PROFILE.md "
+                "(append-only; never alter prior sections). You may edit or add non-approved "
+                "nodes in DAG_PLAN.yaml, but never modify approved nodes' ids, depends_on, or "
+                "deliverables, and never flip human_gate or requires_unblinded_data on any "
+                "existing node."
             ),
             relevant_files=amend_relevant,
         )
@@ -143,9 +156,11 @@ class AmendmentHandler:
             dag_path=dag_path,
             old_nodes_by_id=old_nodes_by_id,
             amend_res=amend_res,
+            old_profile=old_profile,
+            profile_path=profile_path,
         )
         if validation_err is not None or updated_plan is None:
-            for p in (spec_path, dag_path):
+            for p in (spec_path, dag_path, profile_path):
                 if (snap_dir / p.name).is_file():
                     shutil.copy2(snap_dir / p.name, p)
             return AmendmentResult(
@@ -177,10 +192,17 @@ class AmendmentHandler:
             f"Amendment {next_n} ({node.id})",
         )
         awaiting_ids = [n.id for n in plan.nodes if n.status == NodeStatus.AWAITING_JOB]
+        committed_artifacts = [spec_path, dag_path, review_path]
+        if (
+            old_profile is not None
+            and profile_path.is_file()
+            and profile_path.read_text(encoding="utf-8") != old_profile
+        ):
+            committed_artifacts.append(profile_path)
         self.ctx.provenance.commit_phase(
             node_id=f"amend_{node.id}",
             message=f"amend({node.id}): {amendment_title}",
-            artifact_paths=[spec_path, dag_path, review_path],
+            artifact_paths=committed_artifacts,
             data_paths=self.ctx.provenance_data_paths(include_blinded=False),
             command=self.ctx.command_str,
             status="amended",
