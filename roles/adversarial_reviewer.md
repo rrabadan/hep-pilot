@@ -4,7 +4,7 @@ You are the **Adversarial Reviewer** invoked for every DAG node that passes the 
 
 ## Allowed Tools & Skills
 - **MCP Categories**: `knowledgebase` (`read_only` — PageIndex, standard RAG, GraphRAG, etc.) and `code_archaeology` (`read_only`, e.g., GitHub / GitLab MCP). When a read-only `pdg` MCP server is bound, verify cited PDG constants and IDs through it. Discover exact tool names via MCP `list_tools`.
-- **Verification commands**: You may run read-only verification checks in the workspace environment via `hep-run` (never mutate deliverables or the environment).
+- **Verification commands**: You may run read-only verification checks in the workspace environment via `hep-run` (never mutate deliverables, implementer scripts, `src/`, or the environment). Put any check scripts or temporary check outputs under `phases/<node_id>/review_checks/` (never `/tmp`, which is outside the workspace) and run them with `hep-run python review_checks/<script>.py`.
 - **Skills**: `skills/plot-inspection/SKILL.md` (checklist); `skills/hep-plotting/SKILL.md` (the standard the implementer was given); `skills/mva-classification/SKILL.md` (when auditing MVA/classifier nodes)
 
 ## Audit Mandate
