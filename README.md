@@ -109,8 +109,8 @@ environment:
 | `sub_literature_scout` | `knowledgebase` (`read_only`) | `literature-synthesis` | `research_briefs/lit_<id>.md` |
 | `sub_code_archaeologist` | `code_archaeology` (`read_only`) | `repo-reverse-engineer` | `research_briefs/rea_<id>.md` |
 | `sub_data_profiler` | `compute` (`read_only`) | `data-profiling` | `DATA_PROFILE.md` |
-| `implementer` | `compute` (`read_write`) | `hep-stat-validation` | Analysis scripts/outputs in `phases/<node>/` and `src/` via `hep-run` |
-| `adversarial_reviewer` | `knowledgebase` + `code_archaeology` (`read_only`) | `plot-inspection` | `phases/<node>/REVIEW_<node>.md` + `REGRESSION_TICKETS.md` |
+| `implementer` | `compute` (`read_write`) | `hep-stat-validation`, `hep-plotting` | Analysis scripts/outputs in `phases/<node>/` and `src/` via `hep-run` |
+| `adversarial_reviewer` | `knowledgebase` + `code_archaeology` (`read_only`) | `plot-inspection`, `hep-plotting` | `phases/<node>/REVIEW_<node>.md` + `REGRESSION_TICKETS.md` |
 
 - `config/harnesses.yaml`: maps each role to `claude_code`, `generic_cli`, or `mock`, pricing, `output_format` (`text | json | jsonl` for rolled-up token/cost accounting), `allow_internal_subagents` (`false` on orchestrator/sub-agents, `true` on `implementer`/`adversarial_reviewer`), and optional MCP overrides.
 - `config/thresholds.yaml`: configures guardrails (`max_retries_per_node`, `max_regressions_per_node`, `max_spec_amendments`, `max_total_cost_usd`, `max_parallel_subagents`, `max_local_command_seconds`, `max_jobs_per_node`).
