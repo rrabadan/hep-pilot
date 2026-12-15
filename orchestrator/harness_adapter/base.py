@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from orchestrator.schemas import McpServerConfig, RegressionTicket, RoleHarnessConfig
 
 
@@ -77,6 +79,27 @@ class AgentResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def _format_skill_entry(path: Path) -> str:
+    """Format a skill bullet with its frontmatter name and description when available."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return f"- {path}"
+    if text.startswith("---\n"):
+        parts = text.split("---\n", 2)
+        if len(parts) >= 3:
+            try:
+                fm = yaml.safe_load(parts[1])
+            except yaml.YAMLError:
+                fm = None
+            if isinstance(fm, dict):
+                name = str(fm.get("name") or path.parent.name).strip()
+                desc = " ".join(str(fm.get("description") or "").split())
+                if desc:
+                    return f"- `{name}` ({path}): {desc}"
+    return f"- {path}"
+
+
 def build_agent_prompt(
     ctx: WorkspaceContext,
     allowed_skills: list[Path],
@@ -97,7 +120,7 @@ def build_agent_prompt(
     if ctx.task_prompt:
         parts.append(f"## Specific Assignment\n{ctx.task_prompt}")
     if allowed_skills:
-        skill_lines = "\n".join(f"- {p}" for p in allowed_skills)
+        skill_lines = "\n".join(_format_skill_entry(p) for p in allowed_skills)
         parts.append(f"## Allowed Skills (Read SKILL.md before executing)\n{skill_lines}")
     if mcp_config:
         mcp_lines = []
