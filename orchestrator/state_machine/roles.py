@@ -43,12 +43,12 @@ ROLE_CAPABILITIES: dict[str, dict[str, Any]] = {
     "implementer": {
         "categories": ["compute"],
         "max_access": "read_write",
-        "skills": ["hep-stat-validation", "hep-plotting", "final-report"],
+        "skills": ["hep-stat-validation", "hep-plotting", "mva-classification", "final-report"],
     },
     "adversarial_reviewer": {
         "categories": ["knowledgebase", "code_archaeology"],
         "max_access": "read_only",
-        "skills": ["plot-inspection", "hep-plotting", "final-report"],
+        "skills": ["plot-inspection", "hep-plotting", "mva-classification", "final-report"],
     },
 }
 

@@ -40,6 +40,7 @@ def test_all_roles_and_skills_present_and_valid() -> None:
         "hep-stat-validation",
         "plot-inspection",
         "hep-plotting",
+        "mva-classification",
     ]
     for s in expected_skills:
         skill_md = root / "skills" / s / "SKILL.md"
