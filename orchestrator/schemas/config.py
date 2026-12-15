@@ -84,6 +84,7 @@ class McpServerConfig(BaseModel):
     allowed_tools: list[str] = Field(default_factory=list)
     read_only_tools: list[str] = Field(default_factory=list)
     read_only_args: list[str] = Field(default_factory=list)
+    write_tools: list[str] = Field(default_factory=list)
     ingest_tool: str | None = None
     enabled: bool = True
     description: str = ""

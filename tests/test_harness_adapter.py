@@ -236,6 +236,7 @@ def test_claude_code_headless_permissions_and_mcp_tool_scoping(monkeypatch, tmp_
         "knowledgebase": McpServerConfig(
             category="knowledgebase", access="read_only", command="kb-mcp",
             allowed_tools=["search", "get_section"],
+            write_tools=["ingest_documents", "reload_library"],
         ),
         "experiment-compute": McpServerConfig(
             category="compute", access="read_write", command="compute-mcp",
@@ -256,6 +257,11 @@ def test_claude_code_headless_permissions_and_mcp_tool_scoping(monkeypatch, tmp_
     )
     assert ClaudeCodeAdapter(cfg).run_agent("Role", ctx_diff, [], mcps).success is True
     assert cmds[-1][cmds[-1].index("--permission-mode") + 1] == "acceptEdits"
+    assert cmds[-1][cmds[-1].index("--setting-sources") + 1] == ""
+    assert "--disable-slash-commands" in cmds[-1]
+    assert cmds[-1][cmds[-1].index("--disallowedTools") + 1] == (
+        "mcp__knowledgebase__ingest_documents,mcp__knowledgebase__reload_library"
+    )
     assert cmds[-1][cmds[-1].index("--add-dir") + 1] == str(repo_dir.resolve())
     assert "--strict-mcp-config" in cmds[-1]
     assert cmds[-1][cmds[-1].index("--allowedTools") + 1] == (
@@ -402,6 +408,10 @@ def test_adapters_capture_stderr_exit_code_and_timeout(
 
 
 def test_build_prompt_default_harnesses_and_unreadable_ref_repo(tmp_path: Path) -> None:
+    skill_md = tmp_path / "SKILL.md"
+    skill_md.write_text("---\nname: demo-skill\ndescription: Short summary.\n---\n", "utf-8")
+    p_with_skill = build_agent_prompt(_ctx(tmp_path), [skill_md], {})
+    assert f"- `demo-skill` ({skill_md}): Short summary." in p_with_skill
     assert "## Previous Attempt Feedback" not in build_agent_prompt(_ctx(tmp_path), [], {})
     prompt_retry = build_agent_prompt(
         WorkspaceContext(

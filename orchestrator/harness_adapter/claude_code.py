@@ -55,6 +55,37 @@ def _build_claude_allowed_tools(
     return tools
 
 
+def _build_claude_disallowed_tools(
+    allow_internal_subagents: bool,
+    mcp_config: dict[str, McpServerConfig] | None,
+) -> list[str]:
+    """Collect disallowed tools: internal subagents (when off) + write tools on read-only MCPs."""
+    tools: list[str] = []
+    seen: set[str] = set()
+
+    def _add(item: str) -> None:
+        if item and item not in seen:
+            seen.add(item)
+            tools.append(item)
+
+    if not allow_internal_subagents:
+        _add("Agent")
+        _add("Task")
+    if mcp_config:
+        for server_name in sorted(mcp_config.keys()):
+            srv = mcp_config[server_name]
+            if srv.access != "read_only":
+                continue
+            allowed = set(srv.allowed_tools)
+            candidates = list(srv.write_tools)
+            if srv.ingest_tool:
+                candidates.append(srv.ingest_tool)
+            for tool in candidates:
+                if tool not in allowed:
+                    _add(f"mcp__{server_name}__{tool}")
+    return tools
+
+
 class ClaudeCodeAdapter(HarnessAdapter):
     """Adapter for Claude Code CLI (`claude -p ... --output-format json`)."""
 
@@ -96,15 +127,22 @@ class ClaudeCodeAdapter(HarnessAdapter):
             self.config.args_template, "--strict-mcp-config"
         ):
             cmd.append("--strict-mcp-config")
+        if not _has_flag(self.config.args_template, "--setting-sources"):
+            cmd.extend(["--setting-sources", ""])
+        if not _has_flag(self.config.args_template, "--disable-slash-commands"):
+            cmd.append("--disable-slash-commands")
         allowed_tools = _build_claude_allowed_tools(self.config.allowed_tools, mcp_config)
         if allowed_tools and not _has_flag(
             self.config.args_template, "--allowedTools", "--allowed-tools"
         ):
             cmd.extend(["--allowedTools", ",".join(allowed_tools)])
-        if not self.config.allow_internal_subagents and not _has_flag(
+        disallowed_tools = _build_claude_disallowed_tools(
+            self.config.allow_internal_subagents, mcp_config
+        )
+        if disallowed_tools and not _has_flag(
             self.config.args_template, "--disallowedTools", "--disallowed-tools"
         ):
-            cmd.extend(["--disallowedTools", "Agent,Task"])
+            cmd.extend(["--disallowedTools", ",".join(disallowed_tools)])
         if self.config.args_template:
             cmd.extend(self.config.args_template)
         return cmd
